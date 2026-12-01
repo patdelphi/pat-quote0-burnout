@@ -73,6 +73,14 @@ def _full_sample_snapshot() -> dict:
             "symbol": "$",
             "status": "ok",
         },
+        "kiro": {
+            "ok": True,
+            "remaining": 529.62,
+            "total": 2000,
+            "reset": "2026-11-01",
+            "status": "ok",
+            "raw_status": "",
+        },
     }
 
 
@@ -237,11 +245,13 @@ class TestRlcdCastRendering(unittest.TestCase):
         cx_top_right = [bar_ok.getpixel((x, y)) for y in range(149, 166) for x in range(300, 392)]
         self.assertTrue(all(px == 255 for px in cx_top_right))
 
-        # DeepSeek 余额应右对齐绘制在右半侧，左下角标题右侧保持留白
-        ds_left_mid = [bar_ok.getpixel((x, y)) for y in range(252, 294) for x in range(105, 210)]
-        ds_right = [bar_ok.getpixel((x, y)) for y in range(252, 294) for x in range(270, 392)]
-        self.assertTrue(all(px == 255 for px in ds_left_mid))
-        self.assertTrue(any(px == 0 for px in ds_right))
+        # bar 底栏应为左 DEEPSEEK | 右 KIRO（中间 x=178 垂直分隔线，标题行无多余 OK 徽章）
+        div_pixels = [bar_ok.getpixel((178, y)) for y in range(252, 292)]
+        self.assertTrue(all(px == 0 for px in div_pixels))
+        ds_val_region = [bar_ok.getpixel((x, y)) for y in range(266, 294) for x in range(8, 170)]
+        self.assertTrue(any(px == 0 for px in ds_val_region))
+        kr_val_region = [bar_ok.getpixel((x, y)) for y in range(266, 294) for x in range(188, 392)]
+        self.assertTrue(any(px == 0 for px in kr_val_region))
 
         # 非 ok 告警状态仍应绘制黑底白字提示徽章
         snap_warn = _full_sample_snapshot()
@@ -250,15 +260,38 @@ class TestRlcdCastRendering(unittest.TestCase):
         ag_warn_right = [bar_warn.getpixel((x, y)) for y in range(31, 49) for x in range(340, 392)]
         self.assertTrue(any(px == 0 for px in ag_warn_right))
 
-        # 模板 2 (ring)：CODEX 标题行右侧无多余文本，DEEPSEEK 金额右对齐且底部无 OK 框
+        # 模板 2 (ring)：CODEX 标题行右侧无多余文本，右栏上 DEEPSEEK / 下 KIRO
         ring_ok = rlcd_cast.render_rlcd_image(snap_ok, template="ring").convert("L")
         self.assertEqual(ring_ok.size, (400, 300))
         ring_cx_right = [ring_ok.getpixel((x, y)) for y in range(157, 174) for x in range(140, 244)]
         self.assertTrue(all(px == 255 for px in ring_cx_right))
-        ring_ds_right = [ring_ok.getpixel((x, y)) for y in range(198, 250) for x in range(290, 392)]
+        ring_ds_right = [ring_ok.getpixel((x, y)) for y in range(180, 218) for x in range(265, 392)]
         self.assertTrue(any(px == 0 for px in ring_ds_right))
-        ring_ds_bottom = [ring_ok.getpixel((x, y)) for y in range(260, 294) for x in range(265, 392)]
-        self.assertTrue(all(px == 255 for px in ring_ds_bottom))
+        ring_div = [ring_ok.getpixel((x, 224)) for x in range(260, 392)]
+        self.assertTrue(any(px == 0 for px in ring_div))
+        ring_kr_bottom = [ring_ok.getpixel((x, y)) for y in range(248, 294) for x in range(265, 392)]
+        self.assertTrue(any(px == 0 for px in ring_kr_bottom))
+
+    def test_kiro_states_render_cleanly_in_both_templates(self):
+        cases = [
+            {"ok": True, "remaining": 529.62, "total": 2000, "reset": "2026-11-01", "status": "ok"},
+            {"ok": True, "remaining": 40.5, "total": 50, "reset": "2026-11-01", "status": "warn"},
+            {"ok": True, "remaining": 2, "total": 50, "reset": "--", "status": "hot"},
+            {"ok": False, "raw_status": "查询中..."},
+            {"ok": False, "raw_status": "查询超时"},
+            {"ok": False, "raw_status": "未找到 CLI"},
+            None,
+        ]
+        for kiro_val in cases:
+            snap = _full_sample_snapshot()
+            if kiro_val is None:
+                snap.pop("kiro", None)
+            else:
+                snap["kiro"] = kiro_val
+            for tpl in ("bar", "ring"):
+                png = rlcd_cast.render_rlcd_png(snap, template=tpl)
+                img = Image.open(io.BytesIO(png))
+                self.assertEqual(img.size, (400, 300))
 
     def test_ring_stroke_is_thickened_and_readable(self):
         snap = _full_sample_snapshot()
@@ -531,6 +564,7 @@ class TestLocalAppRlcdIntegration(unittest.TestCase):
         win = self._create_window({"RLCD_CAST_ENABLED": "0"})
         try:
             with patch.object(local_app, "build_snapshot", return_value=_full_sample_snapshot()), \
+                 patch.object(local_app, "get_kiro_usage", return_value={"ok": False}), \
                  patch.object(local_app, "push_snapshot_to_cast") as push_mock, \
                  patch.object(win.root, "after"):
                 win._fetch_and_update()
@@ -554,25 +588,28 @@ class TestLocalAppRlcdIntegration(unittest.TestCase):
                         self._target()
 
             with patch.object(local_app, "build_snapshot", return_value=snap), \
+                 patch.object(local_app, "get_kiro_usage", return_value={"ok": True, "remaining": 40, "total": 50, "reset": "2026-12-01", "status": "ok"}), \
                  patch.object(local_app, "push_snapshot_to_cast", return_value={"ok": True}) as push_mock, \
                  patch.object(local_app.threading, "Thread", ImmediateThread), \
                  patch.object(win.root, "after"):
                 win._fetch_and_update()
-                self.assertEqual(push_mock.call_count, 1)
+                self.assertEqual(push_mock.call_count, 2)
+                self.assertEqual(push_mock.call_args_list[0].args[0]["kiro"], snap["kiro"])
+                self.assertEqual(push_mock.call_args_list[1].args[0]["kiro"]["remaining"], 40)
                 self.assertEqual(push_mock.call_args.kwargs.get("template_override"), "bar")
 
                 win._set_template("ring")
-                self.assertEqual(push_mock.call_count, 2)
+                self.assertEqual(push_mock.call_count, 3)
                 self.assertEqual(push_mock.call_args.kwargs.get("template_override"), "ring")
 
                 # 关闭开关后通过手动推送仍可执行单次推送，常规切换则不再触发
                 win._rlcd_enabled_var.set(False)
                 win._on_toggle_rlcd_cast()
                 win._set_template("bar")
-                self.assertEqual(push_mock.call_count, 2)
+                self.assertEqual(push_mock.call_count, 3)
 
                 win.push_to_rlcd_now()
-                self.assertEqual(push_mock.call_count, 3)
+                self.assertEqual(push_mock.call_count, 4)
         finally:
             win.root.destroy()
 

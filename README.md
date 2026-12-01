@@ -1,4 +1,4 @@
-# quote0-burnout
+﻿# quote0-burnout
 
 AI 用量仪表盘 — OpenAI Codex + DeepSeek，支持墨水屏推送和 Windows 桌面置顶弹窗。
 
@@ -8,6 +8,7 @@ AI 用量仪表盘 — OpenAI Codex + DeepSeek，支持墨水屏推送和 Window
 
 - **Codex**：双窗口（5h / Wk），进度条 + 余量百分比 + 重置倒计时
 - **DeepSeek**：余额显示 + 状态标
+- **Kiro**：桌面窗口显示套餐剩余 credits 和重置日期，通过已登录的 Kiro CLI 获取；附加 credits 单独计算
 - Codex 数据默认通过 Codex CLI 的 `app-server` 获取，自动复用当前登录状态
 - 旧版环境自动回退到 OpenAI OAuth HTTP 接口；JSBox 小组件使用兼容 HTTP 接口
 
@@ -166,3 +167,5 @@ python display.py --debug-json  # 查看数据快照
 
 - **Codex 显示 "no auth"** — 运行 `codex login` 重新认证；旧版环境可设置 `CODEX_ACCESS_TOKEN`
 - **DeepSeek 显示 "no key"** — 检查 .env 中 `DEEPSEEK_API_KEY` 是否正确填写
+- **Kiro 显示“未找到 CLI”** — 安装并登录 Kiro CLI，确认 `kiro-cli` 可运行。Windows 同时支持用户目录下的默认安装位置。
+- **Kiro 显示“查询超时”或“额度格式不可识别”** — 检查 `kiro-cli chat --v2 --no-interactive /usage` 是否能正常输出套餐额度；CLI 查询超时限制为 30 秒。

@@ -337,6 +337,70 @@ def _format_reset_lines(reset_credits: Any, first_line_cards: Optional[int] = No
     return f"{head}  {prefix}{line1_dates}", line2_dates
 
 
+def _format_deepseek_display(ds: Any) -> tuple[str, str]:
+    """整理 DeepSeek 余额展示文本与状态标签。"""
+    if not isinstance(ds, Mapping):
+        return "error", "ERR"
+    if ds.get("ok"):
+        bal = ds.get("balance")
+        sym = str(ds.get("symbol") or "$")
+        bal_text = f"{sym}{float(bal):.2f}" if _is_num(bal) else f"{sym}?"
+        return bal_text, _status_tag(str(ds.get("status", "ok")), True)
+    return str(ds.get("raw_status") or "error"), "ERR"
+
+
+def _format_kiro_display(kiro: Any) -> tuple[str, str, str, str]:
+    """整理 Kiro 套餐额度文本、完整/精简重置时间与状态标签。"""
+    if not isinstance(kiro, Mapping) or not kiro:
+        return "--", "", "", "--"
+    if kiro.get("ok"):
+        remaining = kiro.get("remaining")
+        total = kiro.get("total")
+        if _is_num(remaining) and _is_num(total):
+            val_text = f"{float(remaining):g}/{float(total):g}"
+        else:
+            val_text = "--"
+
+        reset_raw = str(kiro.get("reset") or "").strip()
+        if reset_raw and reset_raw != "--":
+            prefix = "重置 " if _FONT_HAS_CJK else "RST "
+            reset_full = f"{prefix}{reset_raw}"
+            if len(reset_raw) == 10 and reset_raw[4] == "-" and reset_raw[7] == "-":
+                reset_short = f"{prefix}{reset_raw[5:]}"
+            else:
+                reset_short = reset_full
+        else:
+            reset_full = ""
+            reset_short = ""
+
+        tag = _status_tag(str(kiro.get("status", "ok")), True)
+        return val_text, reset_full, reset_short, tag
+
+    raw = str(kiro.get("raw_status") or "").strip()
+    if raw == "查询中...":
+        return "查询中...", "", "", "OK"
+    return raw or "error", "", "", "ERR"
+
+
+def _draw_right_aligned_value(
+    draw: ImageDraw.ImageDraw,
+    right_x: int,
+    center_y: int,
+    text: str,
+    sizes: tuple[int, ...],
+    max_w: int,
+) -> None:
+    """在指定右边界与垂直中心绘制自适应大字号右对齐文本。"""
+    f_val = _fit_font(draw, text, sizes, max_w)
+    safe_val = _truncate_text(draw, text, f_val, max_w)
+    bbox = draw.textbbox((0, 0), safe_val, font=f_val)
+    vw = bbox[2] - bbox[0]
+    vh = bbox[3] - bbox[1]
+    vx = right_x - vw - bbox[0]
+    vy = center_y - vh // 2 - bbox[1]
+    draw.text((vx, vy), safe_val, font=f_val, fill=BLACK)
+
+
 def _draw_header(draw: ImageDraw.ImageDraw, width: int, snap: Mapping[str, Any]) -> None:
     """绘制顶部 30px 纯黑状态栏与右上角矢量状态指示灯。"""
     bar_h = 30
@@ -350,14 +414,25 @@ def _draw_header(draw: ImageDraw.ImageDraw, width: int, snap: Mapping[str, Any])
     ag = snap.get("antigravity", {})
     cx = snap.get("codex", {})
     ds = snap.get("deepseek", {})
+    kr = snap.get("kiro")
+    if isinstance(kr, Mapping) and kr:
+        kr_ok = bool(kr.get("ok"))
+        kr_st = str(kr.get("status", "unknown")).lower()
+        kr_loading = (not kr_ok) and str(kr.get("raw_status") or "").strip() in ("", "查询中...")
+    else:
+        kr_ok = False
+        kr_st = "unknown"
+        kr_loading = True
+
     items = (
-        ("A", str(ag.get("status", "unknown")).lower(), bool(ag.get("ok"))),
-        ("C", str(cx.get("status", "unknown")).lower(), bool(cx.get("ok"))),
-        ("D", str(ds.get("status", "unknown")).lower(), bool(ds.get("ok"))),
+        ("A", str(ag.get("status", "unknown")).lower(), bool(ag.get("ok")), False),
+        ("C", str(cx.get("status", "unknown")).lower(), bool(cx.get("ok")), False),
+        ("D", str(ds.get("status", "unknown")).lower(), bool(ds.get("ok")), False),
+        ("K", kr_st, kr_ok, kr_loading),
     )
     dot_r = 4
     cur_x = width - 9
-    for letter, st, ok_flag in reversed(items):
+    for letter, st, ok_flag, loading in reversed(items):
         lb = draw.textbbox((0, 0), letter, font=f_meta)
         lw = lb[2] - lb[0]
         lh = lb[3] - lb[1]
@@ -366,14 +441,14 @@ def _draw_header(draw: ImageDraw.ImageDraw, width: int, snap: Mapping[str, Any])
         draw.text((cur_x - lb[0], ly), letter, font=f_meta, fill=WHITE)
         dot_cx = cur_x - 4 - dot_r
         dot_cy = bar_h // 2
-        if not ok_flag:
+        if not ok_flag and not loading:
             draw.line((dot_cx - 3, dot_cy - 3, dot_cx + 3, dot_cy + 3), fill=WHITE, width=2)
             draw.line((dot_cx - 3, dot_cy + 3, dot_cx + 3, dot_cy - 3), fill=WHITE, width=2)
-        elif st == "ok":
+        elif ok_flag and st == "ok":
             draw.ellipse((dot_cx - dot_r, dot_cy - dot_r, dot_cx + dot_r, dot_cy + dot_r), fill=WHITE)
         else:
             draw.ellipse((dot_cx - dot_r, dot_cy - dot_r, dot_cx + dot_r, dot_cy + dot_r), outline=WHITE, width=2)
-        cur_x = dot_cx - dot_r - 9
+        cur_x = dot_cx - dot_r - 7
 
     title_max_w = max(80, cur_x - 10)
     safe_title = _truncate_text(draw, title, f_title, title_max_w)
@@ -386,13 +461,13 @@ def _draw_bar_template(draw: ImageDraw.ImageDraw, width: int, height: int, snap:
     """在 400×300 上绘制四列统一对齐的大字进度条风格（bar）面板。"""
     pad = 8
     f_sec = _get_font(14)
-    f_sec_lg = _get_font(15)
     f_row = _get_font(15)
     f_small = _get_font(12)
 
     ag = snap.get("antigravity", {})
     cx = snap.get("codex", {})
     ds = snap.get("deepseek", {})
+    kr = snap.get("kiro")
 
     # 预先收集 ANTIGRAVITY 与 CODEX 全部数据行，保证两个区块共享同一套四列网格尺寸
     ag_items: list[tuple[str, Optional[float], str, str]] = []
@@ -490,36 +565,45 @@ def _draw_bar_template(draw: ImageDraw.ImageDraw, width: int, height: int, snap:
     # 分隔线
     _draw_dashed_line(draw, pad, width - pad, 244)
 
-    # ── 3. DEEPSEEK 区（y = 248..298）：左侧标题，右侧大号右对齐金额 ──────────
-    if ds.get("ok"):
-        bal = ds.get("balance")
-        sym = str(ds.get("symbol") or "$")
-        bal_text = f"{sym}{float(bal):.2f}" if _is_num(bal) else f"{sym}?"
-        ds_tag = _status_tag(ds.get("status", "ok"), True)
-    else:
-        bal_text = str(ds.get("raw_status") or "error")
-        ds_tag = "ERR"
+    # ── 3. 底栏单行双栏区（y = 246..298）：左 DEEPSEEK | 右 KIRO ────────────
+    split_x = 178
+    draw.line((split_x, 248, split_x, height - 5), fill=BLACK, width=2)
 
-    title_w, _ = _tsize(draw, "DEEPSEEK", f_sec_lg)
-    left_end = pad + title_w
+    # 左栏：DEEPSEEK
+    bal_text, ds_tag = _format_deepseek_display(ds)
+    left_right = split_x - 8
+    left_w = left_right - pad
+    draw.text((pad, 247), "DEEPSEEK", font=f_sec, fill=BLACK)
     if ds_tag != "OK":
-        draw.text((pad, 250), "DEEPSEEK", font=f_sec_lg, fill=BLACK)
-        tag_bbox = draw.textbbox((0, 0), ds_tag, font=f_small)
-        tag_w = (tag_bbox[2] - tag_bbox[0]) + 12
-        _draw_status_pill(draw, pad + tag_w, 271, ds_tag, f_small, invert_pill=True)
-        left_end = max(left_end, pad + tag_w)
-    else:
-        draw.text((pad, 263), "DEEPSEEK", font=f_sec_lg, fill=BLACK)
+        _draw_status_pill(draw, left_right, 246, ds_tag, f_small, invert_pill=True)
+    _draw_right_aligned_value(draw, left_right, 281, bal_text, (26, 24, 21, 18, 15, 13), left_w)
 
-    bal_max_w = max(90, width - pad - left_end - 12)
-    f_big = _fit_font(draw, bal_text, (32, 28, 24, 20), bal_max_w)
-    safe_bal = _truncate_text(draw, bal_text, f_big, bal_max_w)
-    bal_bbox = draw.textbbox((0, 0), safe_bal, font=f_big)
-    bw = bal_bbox[2] - bal_bbox[0]
-    bh = bal_bbox[3] - bal_bbox[1]
-    bx = (width - pad) - bw - bal_bbox[0]
-    by = 272 - bh // 2 - bal_bbox[1]
-    draw.text((bx, by), safe_bal, font=f_big, fill=BLACK)
+    # 右栏：KIRO（右上角显示重置日期或状态徽章，下方大字右对齐显示余量）
+    right_x = split_x + 10
+    right_end = width - pad
+    right_w = right_end - right_x
+    kiro_val, reset_full, reset_short, kiro_tag = _format_kiro_display(kr)
+    draw.text((right_x, 247), "KIRO", font=f_sec, fill=BLACK)
+    title_end = right_x + _tsize(draw, "KIRO", f_sec)[0] + 6
+
+    if kiro_tag not in ("OK", "--"):
+        pill_w = _draw_status_pill(draw, right_end, 246, kiro_tag, f_small, invert_pill=True)
+        rst_right = right_end - pill_w - 6
+        avail_rst = rst_right - title_end
+        if reset_short and avail_rst >= 48:
+            safe_rst = _truncate_text(draw, reset_short, f_small, avail_rst)
+            rst_bbox = draw.textbbox((0, 0), safe_rst, font=f_small)
+            rw = rst_bbox[2] - rst_bbox[0]
+            draw.text((rst_right - rw - rst_bbox[0], 247), safe_rst, font=f_small, fill=BLACK)
+    elif reset_full:
+        avail_rst = right_end - title_end
+        rst_cand = reset_full if _tsize(draw, reset_full, f_small)[0] <= avail_rst else reset_short
+        safe_rst = _truncate_text(draw, rst_cand, f_small, avail_rst)
+        rst_bbox = draw.textbbox((0, 0), safe_rst, font=f_small)
+        rw = rst_bbox[2] - rst_bbox[0]
+        draw.text((right_end - rw - rst_bbox[0], 247), safe_rst, font=f_small, fill=BLACK)
+
+    _draw_right_aligned_value(draw, right_end, 281, kiro_val, (26, 24, 21, 18, 15, 13), right_w)
 
 
 def _draw_ring_template(draw: ImageDraw.ImageDraw, width: int, height: int, snap: Mapping[str, Any]) -> None:
@@ -527,12 +611,12 @@ def _draw_ring_template(draw: ImageDraw.ImageDraw, width: int, height: int, snap
     pad = 8
     f_sec = _get_font(14)
     f_lbl = _get_font(14)
-    f_sub = _get_font(13)
     f_small = _get_font(12)
 
     ag = snap.get("antigravity", {})
     cx_data = snap.get("codex", {})
     ds = snap.get("deepseek", {})
+    kr = snap.get("kiro")
 
     # ── 上半区：ANTIGRAVITY 4 加粗圆环（64px 直径，8px 环宽）────────────────
     draw.text((pad, 32), "ANTIGRAVITY", font=f_sec, fill=BLACK)
@@ -598,30 +682,39 @@ def _draw_ring_template(draw: ImageDraw.ImageDraw, width: int, height: int, snap
         err_msg = _truncate_text(draw, f"ERR: {cx_data.get('raw_status', 'unavailable')}", f_lbl, split_x - pad - 8)
         draw.text((pad, 212), err_msg, font=f_lbl, fill=BLACK)
 
-    # ── 下半区右栏：DEEPSEEK 余额（右对齐贴齐右侧边界）────────────────────
+    # ── 下半区右栏：上下双卡片（DEEPSEEK + KIRO）────────────────────────────
     right_x = split_x + 10
-    right_max_w = max(64, width - pad - right_x)
+    right_end = width - pad
+    right_max_w = max(64, right_end - right_x)
+
+    # 上卡：DEEPSEEK
+    bal_text, ds_tag = _format_deepseek_display(ds)
     draw.text((right_x, 159), "DEEPSEEK", font=f_sec, fill=BLACK)
-    if ds.get("ok"):
-        bal = ds.get("balance")
-        sym = str(ds.get("symbol") or "$")
-        bal_text = f"{sym}{float(bal):.2f}" if _is_num(bal) else f"{sym}?"
-        ds_tag = _status_tag(ds.get("status", "ok"), True)
-    else:
-        bal_text = str(ds.get("raw_status") or "error")
-        ds_tag = "ERR"
-
     if ds_tag != "OK":
-        _draw_status_pill(draw, width - pad, 158, ds_tag, f_small, invert_pill=True)
+        _draw_status_pill(draw, right_end, 158, ds_tag, f_small, invert_pill=True)
+    _draw_right_aligned_value(draw, right_end, 199, bal_text, (26, 24, 21, 18, 15, 13), right_max_w)
 
-    f_big = _fit_font(draw, bal_text, (28, 25, 22, 19), right_max_w)
-    safe_bal = _truncate_text(draw, bal_text, f_big, right_max_w)
-    bal_bbox = draw.textbbox((0, 0), safe_bal, font=f_big)
-    bw = bal_bbox[2] - bal_bbox[0]
-    bh = bal_bbox[3] - bal_bbox[1]
-    bx = (width - pad) - bw - bal_bbox[0]
-    by = 224 - bh // 2 - bal_bbox[1]
-    draw.text((bx, by), safe_bal, font=f_big, fill=BLACK)
+    _draw_dashed_line(draw, right_x, right_end, 224)
+
+    # 下卡：KIRO
+    kiro_val, reset_full, reset_short, kiro_tag = _format_kiro_display(kr)
+    draw.text((right_x, 229), "KIRO", font=f_sec, fill=BLACK)
+    if kiro_tag not in ("OK", "--"):
+        _draw_status_pill(draw, right_end, 228, kiro_tag, f_small, invert_pill=True)
+    _draw_right_aligned_value(
+        draw, right_end, 262 if reset_full else 268, kiro_val, (24, 21, 19, 17, 15, 13), right_max_w
+    )
+    if reset_full:
+        f_11 = _get_font(11)
+        if _tsize(draw, reset_full, f_11)[0] <= right_max_w:
+            f_kr_rst = _fit_font(draw, reset_full, (12, 11), right_max_w)
+            rst_str = reset_full
+        else:
+            f_kr_rst = _fit_font(draw, reset_short, (12, 11), right_max_w)
+            rst_str = _truncate_text(draw, reset_short, f_kr_rst, right_max_w)
+        rst_bbox = draw.textbbox((0, 0), rst_str, font=f_kr_rst)
+        rw = rst_bbox[2] - rst_bbox[0]
+        draw.text((right_end - rw - rst_bbox[0], 280), rst_str, font=f_kr_rst, fill=BLACK)
 
 
 def render_rlcd_image(

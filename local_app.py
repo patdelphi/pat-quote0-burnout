@@ -3,9 +3,9 @@
 quote0-burnout 本地弹窗 — Windows 桌面置顶显示 AI 额度数据。
 
 功能：
-  - 从 Antigravity、Codex（OpenAI）和 DeepSeek 获取实时用量/余额
+  - 从 Antigravity、Codex、DeepSeek 和 Kiro 获取实时用量/余额
   - tkinter 无边框置顶窗口，深色主题，像素风格
-  - 支持分别折叠/展开 Antigravity、Codex、DeepSeek 模块
+  - 支持分别折叠/展开 Antigravity、Codex、DeepSeek、Kiro 模块
   - 每 5 分钟自动刷新，双击或 F5 手动刷新，+/- 调整字号，/* 调整透明度
   - 支持拖动、系统托盘最小化
 
@@ -65,7 +65,7 @@ import tkinter as tk
 from dataclasses import replace
 from tkinter import font as tkfont
 
-from display import build_snapshot
+from display import build_snapshot, get_kiro_usage
 from rlcd_cast import load_rlcd_cast_config, push_snapshot_to_cast
 from tray_util import TrayManager
 
@@ -209,7 +209,7 @@ class Quote0Window:
         self._setup_fonts()
 
         # 模块折叠状态（默认全部展开）
-        self._collapsed = {"antigravity": False, "codex": False, "deepseek": False}
+        self._collapsed = {"antigravity": False, "codex": False, "deepseek": False, "kiro": False}
         self._sections = {}
         self._template = "bar"
         self._last_snapshot = None
@@ -576,6 +576,23 @@ class Quote0Window:
 
         self._bind_collapsible("deepseek", "DEEPSEEK", self.lbl_ds_title, self.ds_body)
 
+        # ── KIRO 区域：显示套餐剩余 credits 和重置日期 ───────────────────────
+        tk.Frame(self.root, height=1, bg=DIVIDER).pack(fill="x", padx=pad, pady=3)
+        self.kiro_frame = tk.Frame(self.root, bg=BG_COLOR)
+        self.kiro_frame.pack(fill="x", padx=pad, pady=(2, 8))
+        self.lbl_kiro_title = tk.Label(self.kiro_frame, text="▼ KIRO", font=self.font_label,
+                                       bg=BG_COLOR, fg=FG_COLOR)
+        self.lbl_kiro_title.pack(anchor="w")
+        self.kiro_body = tk.Frame(self.kiro_frame, bg=BG_COLOR)
+        self.kiro_body.pack(fill="x")
+        self.lbl_kiro_balance = tk.Label(self.kiro_body, text="-- / -- credits", font=self.font_data,
+                                         bg=BG_COLOR, fg=FG_COLOR, anchor="w")
+        self.lbl_kiro_balance.pack(anchor="w")
+        self.lbl_kiro_reset = tk.Label(self.kiro_body, text="重置 --", font=self.font_small,
+                                       bg=BG_COLOR, fg=FG_DIM, anchor="w")
+        self.lbl_kiro_reset.pack(anchor="w")
+        self._bind_collapsible("kiro", "KIRO", self.lbl_kiro_title, self.kiro_body)
+
         # 底部显示快捷键，字号随主界面缩放。
         self.lbl_shortcuts = tk.Label(self.root, text="F5 刷新  +- 字号  /* 透明度  1/2 模板",
                                       font=self.font_hint, bg=BG_COLOR, fg=FG_DIM, anchor="w")
@@ -658,8 +675,19 @@ class Quote0Window:
                 "deepseek": {"ok": False, "raw_status": str(e)},
                 "updated_at": "ERR",
             }
-        self.root.after(0, lambda: self._update_ui_safe(snapshot))
-        self._push_rlcd_async(snapshot)
+        # 已有数据先更新，Kiro 超时不延迟窗口和设备投屏；已有有效 Kiro 结果时保留以免 1s 定时器刷回“查询中...”
+        prev_kiro = self._last_snapshot.get("kiro") if isinstance(self._last_snapshot, dict) else None
+        initial_kiro = (
+            prev_kiro
+            if (isinstance(prev_kiro, dict) and prev_kiro.get("ok"))
+            else {"ok": False, "raw_status": "查询中..."}
+        )
+        initial = {**snapshot, "kiro": initial_kiro}
+        self.root.after(0, lambda: self._update_ui_safe(initial))
+        self._push_rlcd_async(initial)
+        final = {**snapshot, "kiro": get_kiro_usage()}
+        self.root.after(0, lambda: self._update_ui_safe(final))
+        self._push_rlcd_async(final)
 
     def _resolve_rlcd_template(self) -> str:
         """确定无线投屏使用的排版模板：sync 跟随窗口当前模板，否则使用 .env 指定模板。"""
@@ -719,8 +747,12 @@ class Quote0Window:
                 snap = build_snapshot()
             except Exception:
                 return
-            self.root.after(0, lambda: self._update_ui_safe(snap))
-            self._push_rlcd_async(snap, force=True)
+            initial = {**snap, "kiro": {"ok": False, "raw_status": "查询中..."}}
+            self.root.after(0, lambda: self._update_ui_safe(initial))
+            self._push_rlcd_async(initial, force=True)
+            final = {**snap, "kiro": get_kiro_usage()}
+            self.root.after(0, lambda: self._update_ui_safe(final))
+            self._push_rlcd_async(final, force=True)
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -831,6 +863,18 @@ class Quote0Window:
             err = ds.get("raw_status", "error")
             self.lbl_ds_balance.config(text=err, fg=FG_HOT)
             self.lbl_ds_status.config(text="ERR", fg=FG_HOT)
+
+        # Kiro 显示套餐余量；附加 credits 可能另行计算。
+        kiro = snapshot.get("kiro", {})
+        if kiro.get("ok"):
+            remaining = kiro["remaining"]
+            total = kiro["total"]
+            self.lbl_kiro_balance.config(text=f"套餐剩余 {remaining:g} / {total:g} credits",
+                                         fg=status_color(kiro.get("status", "unknown")))
+            self.lbl_kiro_reset.config(text=f"重置 {kiro.get('reset', '--')}", fg=FG_DIM)
+        else:
+            self.lbl_kiro_balance.config(text=kiro.get("raw_status", "暂无数据"), fg=FG_HOT)
+            self.lbl_kiro_reset.config(text="重置 --", fg=FG_DIM)
 
         self._last_snapshot = snapshot
         self._update_rings(snapshot)

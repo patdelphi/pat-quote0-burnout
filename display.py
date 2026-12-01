@@ -14,8 +14,10 @@ quote0-burnout v0.6 — AI 额度数据获取与快照构建模块。
 from __future__ import annotations
 
 import json
+import math
 import os
 import queue
+import re
 import shutil
 import subprocess
 import threading
@@ -164,6 +166,71 @@ def _hidden_subprocess_kwargs(use_no_window: bool = True) -> dict:
         si.wShowWindow = getattr(subprocess, "SW_HIDE", 0)
         kwargs["startupinfo"] = si
     return kwargs
+
+
+# kiro-cli 冷启动或令牌刷新时耗时可能超过 15 秒，放宽至 30 秒超时
+KIRO_COMMAND_TIMEOUT = 30
+
+
+def _find_kiro_command():
+    """优先使用 PATH，兼容 Windows 用户安装目录。"""
+    command = shutil.which("kiro-cli")
+    if command:
+        return command
+    local_app_data = os.environ.get("LOCALAPPDATA")
+    if local_app_data:
+        candidate = Path(local_app_data) / "Kiro-Cli" / "kiro-cli.exe"
+        if candidate.is_file():
+            return str(candidate)
+    return None
+
+
+def parse_kiro_usage(text: str) -> dict:
+    """解析 CLI 的套餐额度；附加 credits 不属于套餐余量。"""
+    number = r"[0-9][0-9,]*(?:\.[0-9]+)?"
+    match = re.search(
+        rf"Credits\s*\(\s*({number})\s+of\s+({number})\s+covered\s+in\s+plan\s*\)",
+        text, re.IGNORECASE,
+    )
+    if not match:
+        return {"ok": False, "raw_status": "额度格式不可识别"}
+    try:
+        used, total = (float(value.replace(",", "")) for value in match.groups())
+        if not math.isfinite(used) or not math.isfinite(total) or total <= 0:
+            raise ValueError("额度上限无效")
+    except (ValueError, OverflowError):
+        return {"ok": False, "raw_status": "额度格式不可识别"}
+    reset = re.search(r"resets\s+on\s+(\d{4}-\d{2}-\d{2})", text, re.IGNORECASE)
+    used_pct = round(min(1.0, used / total) * 100)
+    return {
+        "ok": True,
+        "remaining": max(0, round(total - used, 2)),
+        "total": total,
+        "reset": reset.group(1) if reset else "--",
+        "status": _pct_status(used_pct),
+        "raw_status": "",
+    }
+
+
+def get_kiro_usage() -> dict:
+    """通过 V2 非交互 /usage 获取额度，避免 V3 将命令发送给模型。"""
+    command = _find_kiro_command()
+    if not command:
+        return {"ok": False, "raw_status": "未找到 CLI"}
+    try:
+        process = subprocess.run(
+            [command, "chat", "--v2", "--no-interactive", "/usage"],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True, encoding="utf-8", errors="replace", timeout=KIRO_COMMAND_TIMEOUT,
+            **_hidden_subprocess_kwargs(),
+        )
+        if process.returncode != 0:
+            return {"ok": False, "raw_status": "CLI 查询失败"}
+        return parse_kiro_usage(process.stdout)
+    except subprocess.TimeoutExpired:
+        return {"ok": False, "raw_status": "查询超时"}
+    except (OSError, ValueError):
+        return {"ok": False, "raw_status": "CLI 查询失败"}
 
 
 def _get_codex_usage_app_server():
