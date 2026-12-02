@@ -350,14 +350,18 @@ def _format_deepseek_display(ds: Any) -> tuple[str, str]:
 
 
 def _format_kiro_display(kiro: Any) -> tuple[str, str, str, str]:
-    """整理 Kiro 套餐额度文本、完整/精简重置时间与状态标签。"""
+    """整理 Kiro 套餐已消耗/总额文本、完整/精简重置时间与状态标签。"""
     if not isinstance(kiro, Mapping) or not kiro:
         return "--", "", "", "--"
     if kiro.get("ok"):
+        used = kiro.get("used")
         remaining = kiro.get("remaining")
         total = kiro.get("total")
-        if _is_num(remaining) and _is_num(total):
-            val_text = f"{float(remaining):g}/{float(total):g}"
+        if _is_num(used) and _is_num(total):
+            val_text = f"{float(used):g}/{float(total):g}"
+        elif _is_num(remaining) and _is_num(total):
+            computed_used = max(0.0, round(float(total) - float(remaining), 2))
+            val_text = f"{computed_used:g}/{float(total):g}"
         else:
             val_text = "--"
 
@@ -578,7 +582,7 @@ def _draw_bar_template(draw: ImageDraw.ImageDraw, width: int, height: int, snap:
         _draw_status_pill(draw, left_right, 246, ds_tag, f_small, invert_pill=True)
     _draw_right_aligned_value(draw, left_right, 281, bal_text, (26, 24, 21, 18, 15, 13), left_w)
 
-    # 右栏：KIRO（右上角显示重置日期或状态徽章，下方大字右对齐显示余量）
+    # 右栏：KIRO（右上角显示重置日期或状态徽章，下方大字右对齐显示已用/总额）
     right_x = split_x + 10
     right_end = width - pad
     right_w = right_end - right_x

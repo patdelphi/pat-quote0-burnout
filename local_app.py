@@ -576,7 +576,7 @@ class Quote0Window:
 
         self._bind_collapsible("deepseek", "DEEPSEEK", self.lbl_ds_title, self.ds_body)
 
-        # ── KIRO 区域：显示套餐剩余 credits 和重置日期 ───────────────────────
+        # ── KIRO 区域：显示套餐已用 credits 和重置日期 ───────────────────────
         tk.Frame(self.root, height=1, bg=DIVIDER).pack(fill="x", padx=pad, pady=3)
         self.kiro_frame = tk.Frame(self.root, bg=BG_COLOR)
         self.kiro_frame.pack(fill="x", padx=pad, pady=(2, 8))
@@ -864,13 +864,23 @@ class Quote0Window:
             self.lbl_ds_balance.config(text=err, fg=FG_HOT)
             self.lbl_ds_status.config(text="ERR", fg=FG_HOT)
 
-        # Kiro 显示套餐余量；附加 credits 可能另行计算。
+        # Kiro 显示套餐已消耗 / 总数；兼容旧快照缺省 used 时按 total - remaining 反算
         kiro = snapshot.get("kiro", {})
         if kiro.get("ok"):
-            remaining = kiro["remaining"]
             total = kiro["total"]
-            self.lbl_kiro_balance.config(text=f"套餐剩余 {remaining:g} / {total:g} credits",
-                                         fg=status_color(kiro.get("status", "unknown")))
+            used = kiro.get("used")
+            if used is None and kiro.get("remaining") is not None:
+                used = max(0, round(total - kiro["remaining"], 2))
+            if used is not None:
+                self.lbl_kiro_balance.config(
+                    text=f"套餐已用 {used:g} / {total:g} credits",
+                    fg=status_color(kiro.get("status", "unknown")),
+                )
+            else:
+                self.lbl_kiro_balance.config(
+                    text=f"套餐已用 -- / {total:g} credits",
+                    fg=status_color(kiro.get("status", "unknown")),
+                )
             self.lbl_kiro_reset.config(text=f"重置 {kiro.get('reset', '--')}", fg=FG_DIM)
         else:
             self.lbl_kiro_balance.config(text=kiro.get("raw_status", "暂无数据"), fg=FG_HOT)

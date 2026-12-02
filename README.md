@@ -8,7 +8,7 @@ AI 用量仪表盘 — OpenAI Codex + DeepSeek，支持墨水屏推送和 Window
 
 - **Codex**：双窗口（5h / Wk），进度条 + 余量百分比 + 重置倒计时
 - **DeepSeek**：余额显示 + 状态标
-- **Kiro**：桌面窗口显示套餐剩余 credits 和重置日期，通过已登录的 Kiro CLI 获取；附加 credits 单独计算
+- **Kiro**：桌面窗口显示套餐已用 / 总 credits 和重置日期，通过已登录的 Kiro CLI 获取；附加 credits 单独计算
 - Codex 数据默认通过 Codex CLI 的 `app-server` 获取，自动复用当前登录状态
 - 旧版环境自动回退到 OpenAI OAuth HTTP 接口；JSBox 小组件使用兼容 HTTP 接口
 

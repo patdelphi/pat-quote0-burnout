@@ -186,7 +186,7 @@ def _find_kiro_command():
 
 
 def parse_kiro_usage(text: str) -> dict:
-    """解析 CLI 的套餐额度；附加 credits 不属于套餐余量。"""
+    """解析 CLI 的套餐已消耗额度与总额度；附加 credits 不属于套餐统计。"""
     number = r"[0-9][0-9,]*(?:\.[0-9]+)?"
     match = re.search(
         rf"Credits\s*\(\s*({number})\s+of\s+({number})\s+covered\s+in\s+plan\s*\)",
@@ -204,6 +204,7 @@ def parse_kiro_usage(text: str) -> dict:
     used_pct = round(min(1.0, used / total) * 100)
     return {
         "ok": True,
+        "used": max(0, round(used, 2)),
         "remaining": max(0, round(total - used, 2)),
         "total": total,
         "reset": reset.group(1) if reset else "--",

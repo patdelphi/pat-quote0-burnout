@@ -75,6 +75,7 @@ def _full_sample_snapshot() -> dict:
         },
         "kiro": {
             "ok": True,
+            "used": 1470.38,
             "remaining": 529.62,
             "total": 2000,
             "reset": "2026-11-01",
@@ -273,10 +274,24 @@ class TestRlcdCastRendering(unittest.TestCase):
         self.assertTrue(any(px == 0 for px in ring_kr_bottom))
 
     def test_kiro_states_render_cleanly_in_both_templates(self):
+        self.assertEqual(
+            rlcd_cast._format_kiro_display({"ok": True, "used": 1470.38, "total": 2000, "reset": "2026-11-01", "status": "ok"})[0],
+            "1470.38/2000",
+        )
+        self.assertEqual(
+            rlcd_cast._format_kiro_display({"ok": True, "remaining": 40.5, "total": 50, "reset": "2026-11-01", "status": "warn"})[0],
+            "9.5/50",
+        )
+        self.assertEqual(
+            rlcd_cast._format_kiro_display({"ok": True, "used": 0, "remaining": 50, "total": 50, "reset": "--", "status": "ok"})[0],
+            "0/50",
+        )
+
         cases = [
-            {"ok": True, "remaining": 529.62, "total": 2000, "reset": "2026-11-01", "status": "ok"},
-            {"ok": True, "remaining": 40.5, "total": 50, "reset": "2026-11-01", "status": "warn"},
-            {"ok": True, "remaining": 2, "total": 50, "reset": "--", "status": "hot"},
+            {"ok": True, "used": 1470.38, "remaining": 529.62, "total": 2000, "reset": "2026-11-01", "status": "ok"},
+            {"ok": True, "used": 9.5, "remaining": 40.5, "total": 50, "reset": "2026-11-01", "status": "warn"},
+            {"ok": True, "used": 0, "remaining": 50, "total": 50, "reset": "--", "status": "ok"},
+            {"ok": True, "used": 48, "remaining": 2, "total": 50, "reset": "--", "status": "hot"},
             {"ok": False, "raw_status": "查询中..."},
             {"ok": False, "raw_status": "查询超时"},
             {"ok": False, "raw_status": "未找到 CLI"},
@@ -588,14 +603,14 @@ class TestLocalAppRlcdIntegration(unittest.TestCase):
                         self._target()
 
             with patch.object(local_app, "build_snapshot", return_value=snap), \
-                 patch.object(local_app, "get_kiro_usage", return_value={"ok": True, "remaining": 40, "total": 50, "reset": "2026-12-01", "status": "ok"}), \
+                 patch.object(local_app, "get_kiro_usage", return_value={"ok": True, "used": 10, "remaining": 40, "total": 50, "reset": "2026-12-01", "status": "ok"}), \
                  patch.object(local_app, "push_snapshot_to_cast", return_value={"ok": True}) as push_mock, \
                  patch.object(local_app.threading, "Thread", ImmediateThread), \
                  patch.object(win.root, "after"):
                 win._fetch_and_update()
                 self.assertEqual(push_mock.call_count, 2)
                 self.assertEqual(push_mock.call_args_list[0].args[0]["kiro"], snap["kiro"])
-                self.assertEqual(push_mock.call_args_list[1].args[0]["kiro"]["remaining"], 40)
+                self.assertEqual(push_mock.call_args_list[1].args[0]["kiro"]["used"], 10)
                 self.assertEqual(push_mock.call_args.kwargs.get("template_override"), "bar")
 
                 win._set_template("ring")
