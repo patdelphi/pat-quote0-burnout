@@ -170,6 +170,47 @@ def _hidden_subprocess_kwargs(use_no_window: bool = True) -> dict:
 
 # kiro-cli 冷启动或令牌刷新时耗时可能超过 15 秒，放宽至 30 秒超时
 KIRO_COMMAND_TIMEOUT = 30
+# kiro-cli 打印完额度后可能在退出上报遥测时卡顿，最多等待 2 秒优雅退出
+KIRO_EXIT_GRACE_SECONDS = 2.0
+# 真正输出额度前超时的最大尝试次数（含 1 次自动重试）
+KIRO_MAX_ATTEMPTS = 2
+
+
+def _terminate_process_tree(process) -> None:
+    """强制结束子进程及其可能残留的孙进程树（如 kiro-cli 拉起的 ACP server）。"""
+    if process is None:
+        return
+    try:
+        if process.poll() is not None:
+            return
+    except Exception:
+        return
+
+    pid = getattr(process, "pid", None)
+    if os.name == "nt" and pid:
+        try:
+            subprocess.run(
+                ["taskkill", "/F", "/T", "/PID", str(pid)],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=5,
+                **_hidden_subprocess_kwargs(),
+            )
+        except Exception:
+            pass
+
+    try:
+        if process.poll() is None:
+            process.terminate()
+            process.wait(timeout=1)
+    except Exception:
+        try:
+            if process.poll() is None:
+                process.kill()
+                process.wait(timeout=1)
+        except Exception:
+            pass
 
 
 def _find_kiro_command():
@@ -213,25 +254,127 @@ def parse_kiro_usage(text: str) -> dict:
     }
 
 
+def _run_kiro_usage_once(command: str, timeout: float) -> tuple[dict, bool]:
+    """流式读取 kiro-cli 输出；拿到有效额度后不再被退出阶段遥测阻塞。"""
+    process = subprocess.Popen(
+        [command, "chat", "--v2", "--no-interactive", "/usage"],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        bufsize=1,
+        **_hidden_subprocess_kwargs(),
+    )
+    stdout_chunks: list[str] = []
+    parsed_result: list[dict] = []
+    done_event = threading.Event()
+    eof_event = threading.Event()
+
+    def _read_stdout() -> None:
+        try:
+            if process.stdout is None:
+                return
+            for line in process.stdout:
+                stdout_chunks.append(line)
+                if not parsed_result:
+                    candidate = parse_kiro_usage("".join(stdout_chunks))
+                    if candidate.get("ok"):
+                        parsed_result.append(candidate)
+                        done_event.set()
+        except Exception:
+            pass
+        finally:
+            eof_event.set()
+            done_event.set()
+
+    def _drain_stderr() -> None:
+        try:
+            if process.stderr is None:
+                return
+            for _ in process.stderr:
+                pass
+        except Exception:
+            pass
+
+    stdout_thread = threading.Thread(target=_read_stdout, daemon=True)
+    stderr_thread = threading.Thread(target=_drain_stderr, daemon=True)
+    stdout_thread.start()
+    stderr_thread.start()
+
+    try:
+        deadline = time.monotonic() + max(0.01, float(timeout))
+        while time.monotonic() < deadline:
+            remaining = deadline - time.monotonic()
+            if done_event.wait(timeout=min(0.2, max(0.01, remaining))):
+                break
+            if process.poll() is not None:
+                break
+
+        if parsed_result:
+            # 已拿到额度，仅短暂等待进程自然退出；超时则清理进程树并直接返回结果
+            try:
+                process.wait(timeout=KIRO_EXIT_GRACE_SECONDS)
+            except subprocess.TimeoutExpired:
+                _terminate_process_tree(process)
+            stdout_thread.join(timeout=0.5)
+            final_parsed = parse_kiro_usage("".join(stdout_chunks))
+            return (final_parsed if final_parsed.get("ok") else parsed_result[0]), False
+
+        if eof_event.is_set() or process.poll() is not None:
+            wait_sec = max(0.1, deadline - time.monotonic())
+            try:
+                process.wait(timeout=wait_sec)
+            except subprocess.TimeoutExpired:
+                _terminate_process_tree(process)
+                stdout_thread.join(timeout=0.5)
+                final_parsed = parse_kiro_usage("".join(stdout_chunks))
+                if final_parsed.get("ok"):
+                    return final_parsed, False
+                return {"ok": False, "raw_status": "查询超时"}, True
+            stdout_thread.join(timeout=0.5)
+            final_parsed = parse_kiro_usage("".join(stdout_chunks))
+            if final_parsed.get("ok"):
+                return final_parsed, False
+            if process.returncode != 0:
+                return {"ok": False, "raw_status": "CLI 查询失败"}, False
+            return final_parsed, False
+
+        # 输出额度前真正超时，清理残留进程树并标记可重试
+        _terminate_process_tree(process)
+        stdout_thread.join(timeout=0.5)
+        final_parsed = parse_kiro_usage("".join(stdout_chunks))
+        if final_parsed.get("ok"):
+            return final_parsed, False
+        return {"ok": False, "raw_status": "查询超时"}, True
+    finally:
+        _terminate_process_tree(process)
+        for pipe in (process.stdout, process.stderr):
+            if pipe is not None:
+                try:
+                    pipe.close()
+                except Exception:
+                    pass
+
+
 def get_kiro_usage() -> dict:
     """通过 V2 非交互 /usage 获取额度，避免 V3 将命令发送给模型。"""
     command = _find_kiro_command()
     if not command:
         return {"ok": False, "raw_status": "未找到 CLI"}
-    try:
-        process = subprocess.run(
-            [command, "chat", "--v2", "--no-interactive", "/usage"],
-            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            text=True, encoding="utf-8", errors="replace", timeout=KIRO_COMMAND_TIMEOUT,
-            **_hidden_subprocess_kwargs(),
-        )
-        if process.returncode != 0:
+    last_result = {"ok": False, "raw_status": "CLI 查询失败"}
+    for attempt in range(KIRO_MAX_ATTEMPTS):
+        try:
+            result, timed_out = _run_kiro_usage_once(command, KIRO_COMMAND_TIMEOUT)
+        except (OSError, ValueError):
             return {"ok": False, "raw_status": "CLI 查询失败"}
-        return parse_kiro_usage(process.stdout)
-    except subprocess.TimeoutExpired:
-        return {"ok": False, "raw_status": "查询超时"}
-    except (OSError, ValueError):
-        return {"ok": False, "raw_status": "CLI 查询失败"}
+        last_result = result
+        if result.get("ok") or not timed_out:
+            return result
+        if attempt + 1 < KIRO_MAX_ATTEMPTS:
+            continue
+    return last_result
 
 
 def _get_codex_usage_app_server():

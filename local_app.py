@@ -215,6 +215,7 @@ class Quote0Window:
         self._last_snapshot = None
 
         # 构建 UI
+        self._refresh_lock = threading.Lock()
         self._build_ui()
         self._update_rings({})
         self._fit_window()
@@ -553,7 +554,7 @@ class Quote0Window:
 
         # ── DEEPSEEK 区域 ────────────────────────────────────────────────────
         self.ds_frame = tk.Frame(self.root, bg=BG_COLOR)
-        self.ds_frame.pack(fill="x", padx=pad, pady=(2, 8))
+        self.ds_frame.pack(fill="x", padx=pad, pady=(2, 0))
 
         self.lbl_ds_title = tk.Label(self.ds_frame, text="▼ DEEPSEEK", font=self.font_label,
                                       bg=BG_COLOR, fg=FG_COLOR)
@@ -563,23 +564,27 @@ class Quote0Window:
         self.ds_body.pack(fill="x")
 
         self.ds_row = tk.Frame(self.ds_body, bg=BG_COLOR)
-        self.ds_row.pack(fill="x")
+        self.ds_row.pack(fill="x", pady=(2, 0))
+
+        self.lbl_ds_label = tk.Label(self.ds_row, text="账户余额", font=self.font_data,
+                                      bg=BG_COLOR, fg=FG_COLOR, anchor="w")
+        self.lbl_ds_label.pack(side="left")
 
         self.lbl_ds_balance = tk.Label(self.ds_row, text="$--.--", font=self.font_label,
-                                        bg=BG_COLOR, fg=FG_COLOR)
+                                        bg=BG_COLOR, fg=FG_COLOR, anchor="e")
         self.lbl_ds_balance.pack(side="right")
 
-        # 状态标签（仅 warn/hot 时显示，ok 时隐藏，放在余额下方）
+        # 状态标签（仅 warn/hot/ERR 时打包显示，ok 时隐藏以免撑开与 KIRO 间距）
         self.lbl_ds_status = tk.Label(self.ds_body, text="", font=self.font_data,
                                        bg=BG_COLOR, fg=FG_DIM)
-        self.lbl_ds_status.pack(anchor="e")
 
         self._bind_collapsible("deepseek", "DEEPSEEK", self.lbl_ds_title, self.ds_body)
 
         # ── KIRO 区域：显示套餐已用 credits 和重置日期 ───────────────────────
-        tk.Frame(self.root, height=1, bg=DIVIDER).pack(fill="x", padx=pad, pady=3)
+        self.ds_kiro_divider = tk.Frame(self.root, height=1, bg=DIVIDER)
+        self.ds_kiro_divider.pack(fill="x", padx=pad, pady=2)
         self.kiro_frame = tk.Frame(self.root, bg=BG_COLOR)
-        self.kiro_frame.pack(fill="x", padx=pad, pady=(2, 8))
+        self.kiro_frame.pack(fill="x", padx=pad, pady=(1, 6))
         self.lbl_kiro_title = tk.Label(self.kiro_frame, text="▼ KIRO", font=self.font_label,
                                        bg=BG_COLOR, fg=FG_COLOR)
         self.lbl_kiro_title.pack(anchor="w")
@@ -660,9 +665,22 @@ class Quote0Window:
     # ── 数据刷新 ────────────────────────────────────────────────────────────────
 
     def refresh(self):
-        """在后台线程中获取数据并更新 UI。"""
+        """在后台线程中获取数据并更新 UI；已有刷新在进行时直接跳过，防止并发叠跑。"""
+        if not self._refresh_lock.acquire(blocking=False):
+            return
         self.lbl_time.config(text="更新中...")
-        threading.Thread(target=self._fetch_and_update, daemon=True).start()
+
+        def _worker():
+            try:
+                self._fetch_and_update()
+            finally:
+                self._refresh_lock.release()
+
+        try:
+            threading.Thread(target=_worker, daemon=True).start()
+        except Exception:
+            self._refresh_lock.release()
+            raise
 
     def _fetch_and_update(self):
         """获取数据并在主线程中更新 UI。"""
@@ -847,22 +865,24 @@ class Quote0Window:
             self._draw_bar(self.can_r2, 0, "error")
             self._display_reset_credits(None)
 
-        # DeepSeek（ok 时不显示状态，仅 warn/hot/error 时显示）
+        # DeepSeek（ok 时隐藏状态标签避免占用纵向空白，仅 warn/hot/error 时显示）
         if ds.get("ok"):
             bal = ds.get("balance")
             sym = ds.get("symbol", "$")
             ds_status = ds.get("status", "ok")
             bal_text = f"{sym}{bal:.2f}" if bal is not None else "?"
             self.lbl_ds_balance.config(text=bal_text, fg=status_color(ds_status))
-            # ok 状态隐藏，其他状态显示
             if ds_status == "ok":
                 self.lbl_ds_status.config(text="", fg=FG_DIM)
+                self.lbl_ds_status.pack_forget()
             else:
                 self.lbl_ds_status.config(text=ds_status.upper(), fg=status_color(ds_status))
+                self.lbl_ds_status.pack(anchor="e")
         else:
             err = ds.get("raw_status", "error")
             self.lbl_ds_balance.config(text=err, fg=FG_HOT)
             self.lbl_ds_status.config(text="ERR", fg=FG_HOT)
+            self.lbl_ds_status.pack(anchor="e")
 
         # Kiro 显示套餐已消耗 / 总数；兼容旧快照缺省 used 时按 total - remaining 反算
         kiro = snapshot.get("kiro", {})
@@ -917,12 +937,15 @@ class Quote0Window:
     # ── 定时器 ──────────────────────────────────────────────────────────────────
 
     def _schedule_refresh(self):
-        """安排下一次刷新（带异常保护，防止定时器断链）。"""
-        try:
-            self.refresh()
-        except Exception:
-            pass  # refresh 内部已处理，此处仅保险
-        self.root.after(REFRESH_INTERVAL * 1000, self._schedule_refresh)
+        """按配置周期安排下一次定时刷新，不在启动瞬间重复触发。"""
+        def _tick():
+            try:
+                self.refresh()
+            except Exception:
+                pass  # refresh 内部已处理，此处仅保险
+            self._schedule_refresh()
+
+        self.root.after(REFRESH_INTERVAL * 1000, _tick)
 
     def _schedule_rlcd_push(self) -> None:
         """按配置周期定时向无线投屏后台推送画面；上一帧推流未完成时跳过防堆积。"""

@@ -128,6 +128,35 @@ class LocalAppTemplateTests(unittest.TestCase):
         self.assertEqual(local_app.format_reset_credit_details({"available_count": 0, "credits": []}), "重置卡 0张")
         self.assertEqual(local_app.format_reset_credit_details(None), "重置卡 --")
 
+    def test_deepseek_shows_balance_label_left_and_tightens_kiro_gap(self):
+        self.win._update_ui_safe({
+            "antigravity": {"ok": False},
+            "codex": {"ok": False},
+            "deepseek": {"ok": True, "balance": 425.79, "symbol": "¥", "status": "ok"},
+            "kiro": {"ok": False, "raw_status": "暂无数据"},
+        })
+        self.root.update()
+        self.assertEqual(self.win.lbl_ds_label.cget("text"), "账户余额")
+        self.assertEqual(self.win.lbl_ds_balance.cget("text"), "¥425.79")
+        self.assertLess(self.win.lbl_ds_label.winfo_x(), self.win.lbl_ds_balance.winfo_x())
+        self.assertFalse(self.win.lbl_ds_status.winfo_ismapped())
+        gap = self.win.kiro_frame.winfo_y() - (self.win.ds_frame.winfo_y() + self.win.ds_frame.winfo_height())
+        self.assertLessEqual(gap, 14)
+
+        self.win._update_ui_safe({
+            "deepseek": {"ok": True, "balance": 5.2, "symbol": "¥", "status": "warn"},
+        })
+        self.root.update()
+        self.assertTrue(self.win.lbl_ds_status.winfo_ismapped())
+        self.assertEqual(self.win.lbl_ds_status.cget("text"), "WARN")
+
+        self.win._update_ui_safe({
+            "deepseek": {"ok": False, "raw_status": "余额不可用"},
+        })
+        self.root.update()
+        self.assertTrue(self.win.lbl_ds_status.winfo_ismapped())
+        self.assertEqual(self.win.lbl_ds_status.cget("text"), "ERR")
+
 
 if __name__ == "__main__":
     unittest.main()
