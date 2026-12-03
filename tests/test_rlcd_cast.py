@@ -720,6 +720,27 @@ class TestLocalAppRlcdIntegration(unittest.TestCase):
         finally:
             win_off.root.destroy()
 
+    def test_single_instance_mutex_blocks_duplicate_and_releases(self):
+        mutex_name = f"Local\\Quote0TestMutex_{os.getpid()}_{int(time.time() * 1000)}"
+        h1 = local_app._acquire_single_instance_mutex(mutex_name)
+        self.assertIsNotNone(h1)
+        try:
+            h2 = local_app._acquire_single_instance_mutex(mutex_name)
+            if sys.platform == "win32":
+                self.assertIsNone(h2)
+        finally:
+            local_app._release_single_instance_mutex(h1)
+        h3 = local_app._acquire_single_instance_mutex(mutex_name)
+        self.assertIsNotNone(h3)
+        local_app._release_single_instance_mutex(h3)
+
+        # 模拟高权限实例已持有互斥体时 CreateMutexW 返回 NULL 且 LastError=5 (ACCESS_DENIED)
+        if sys.platform == "win32":
+            with patch.object(local_app.ctypes, "WinDLL") as windll_mock, \
+                 patch.object(local_app.ctypes, "get_last_error", return_value=5):
+                windll_mock.return_value.CreateMutexW.return_value = 0
+                self.assertIsNone(local_app._acquire_single_instance_mutex(mutex_name))
+
 
 if __name__ == "__main__":
     unittest.main()

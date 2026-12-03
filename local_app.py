@@ -964,6 +964,60 @@ class Quote0Window:
 
 # ── 入口 ──────────────────────────────────────────────────────────────────────
 
+_ERROR_ALREADY_EXISTS = 183
+_ERROR_ACCESS_DENIED = 5
+
+
+def _acquire_single_instance_mutex(name: str = "Local\\Quote0BurnoutLocalApp") -> int | None:
+    """Windows 下申请单实例命名互斥体；已存在或被高权限实例占用返回 None，防止多实例同时推屏。"""
+    if sys.platform != "win32":
+        return 1
+    try:
+        from ctypes import wintypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.CreateMutexW.argtypes = [wintypes.LPVOID, wintypes.BOOL, wintypes.LPCWSTR]
+        kernel32.CreateMutexW.restype = wintypes.HANDLE
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+        handle = kernel32.CreateMutexW(None, False, name)
+        err = ctypes.get_last_error()
+        if not handle:
+            return None if err in (_ERROR_ALREADY_EXISTS, _ERROR_ACCESS_DENIED) else 1
+        if err == _ERROR_ALREADY_EXISTS:
+            kernel32.CloseHandle(handle)
+            return None
+        return int(handle)
+    except Exception:
+        return 1
+
+
+def _release_single_instance_mutex(handle: int | None) -> None:
+    """释放 Windows 单实例互斥体句柄。"""
+    if sys.platform != "win32" or handle is None or handle <= 1:
+        return
+    try:
+        from ctypes import wintypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+        kernel32.CloseHandle(wintypes.HANDLE(handle))
+    except Exception:
+        pass
+
+
 if __name__ == "__main__":
-    app = Quote0Window()
-    app.run()
+    mutex_handle = _acquire_single_instance_mutex()
+    if mutex_handle is None:
+        if sys.stderr is not None:
+            try:
+                sys.stderr.write("[Quote0Local] 已有实例在运行，跳过重复启动以免多源抢推\n")
+            except Exception:
+                pass
+        sys.exit(0)
+    try:
+        app = Quote0Window()
+        app.run()
+    finally:
+        _release_single_instance_mutex(mutex_handle)
