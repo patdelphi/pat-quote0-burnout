@@ -1,5 +1,6 @@
 ﻿"""测试 Kiro CLI 额度解析、错误处理、超时重试与桌面窗口展示。"""
 
+import datetime
 import io
 import subprocess
 import threading
@@ -83,7 +84,36 @@ class KiroUsageTests(unittest.TestCase):
         self.assertTrue(result["ok"])
         self.assertEqual(result["used"], 0)
         self.assertEqual(result["remaining"], 50)
+        self.assertEqual(result["bonuses"], [])
         self.assertFalse(display.parse_kiro_usage("Plan: KIRO PRO | 1 usage breakdowns")["ok"])
+
+    def test_parse_multiple_bonuses_expiry_and_pool_status(self):
+        text = (
+            "Estimated Usage | resets on 2027-01-01 | KIRO PRO\n"
+            "Bonus credits\n"
+            "Trial credits: 0.00/500 credits used, expires in 352 days\n"
+            "Kiro re:Invent bonus credits: 33.72/10000 credits used, expires in 48 days\n"
+            "Credits (985.00 of 985 covered in plan), 100.0%\n"
+        )
+        result = display.parse_kiro_usage(text, today=datetime.date(2026, 12, 14))
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["used"], 985.0)
+        self.assertEqual(result["total"], 985.0)
+        self.assertEqual(result["reset"], "2027-01-01")
+        # 套餐已满但仍有大量 Bonus 时，状态按总池计算应为 ok 而非一直标红
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual(len(result["bonuses"]), 2)
+        # 按先到期优先排序
+        b0, b1 = result["bonuses"]
+        self.assertEqual(b0["short_name"], "re:Invent")
+        self.assertAlmostEqual(b0["used"], 33.72)
+        self.assertEqual(b0["total"], 10000.0)
+        self.assertEqual(b0["expires_in_days"], 48)
+        self.assertEqual(b0["expires_on"], "2027-01-31")
+        self.assertEqual(b1["short_name"], "Trial")
+        self.assertEqual(b1["used"], 0)
+        self.assertEqual(b1["total"], 500.0)
+        self.assertEqual(b1["expires_on"], "2027-12-01")
 
     def test_explicit_v2_command_and_parse(self):
         output = "Estimated Usage | resets on 2026-11-01 | KIRO FREE\nCredits (10 of 50 covered in plan)"
@@ -177,20 +207,75 @@ class KiroWindowTests(unittest.TestCase):
         self.assertEqual(events, ["update", "push", "kiro", "update", "push"])
 
     def test_kiro_shows_used_in_both_templates_and_error(self):
-        self.win._update_ui_safe({"kiro": {"ok": True, "used": 9.5, "remaining": 40.5, "total": 50, "reset": "2026-11-01", "status": "ok"}})
-        for template in ("bar", "ring"):
-            self.win._set_template(template)
-            self.root.update()
-            bal_text = self.win.lbl_kiro_balance.cget("text")
-            self.assertIn("已用", bal_text)
-            self.assertIn("9.5", bal_text)
-            self.assertIn("50", bal_text)
-            self.assertIn("2026-11-01", self.win.lbl_kiro_reset.cget("text"))
+        self.win._update_ui_safe({
+            "kiro": {
+                "ok": True,
+                "used": 9.5,
+                "remaining": 40.5,
+                "total": 50,
+                "reset": "2026-11-01",
+                "status": "ok",
+                "bonuses": [
+                    {
+                        "name": "Kiro re:Invent bonus credits",
+                        "short_name": "re:Invent",
+                        "used": 33.72,
+                        "total": 10000,
+                        "expires_in_days": 48,
+                        "expires_on": "2027-01-31",
+                    },
+                    {
+                        "name": "Trial credits",
+                        "short_name": "Trial",
+                        "used": 0,
+                        "total": 500,
+                        "expires_in_days": 352,
+                        "expires_on": "2027-12-01",
+                    },
+                ],
+            }
+        })
+        self.win._set_template("bar")
+        self.root.update()
+        self.assertTrue(self.win.kiro_bars.winfo_ismapped())
+        self.assertFalse(self.win.kiro_rings.winfo_ismapped())
+        self.assertEqual(len(self.win.kiro_bar_rows), 3)
+        self.assertEqual(self.win.kiro_bar_rows[0]["label"].cget("text"), "套餐")
+        self.assertIn("9.5/50", self.win.kiro_bar_rows[0]["info"].cget("text"))
+        self.assertIn("26/11/01", self.win.kiro_bar_rows[0]["info"].cget("text"))
+        self.assertTrue(self.win.kiro_bar_rows[0]["canvas"].find_all())
+        self.assertEqual(self.win.kiro_bar_rows[1]["label"].cget("text"), "re:Invent")
+        self.assertIn("33.72/10000", self.win.kiro_bar_rows[1]["info"].cget("text"))
+        self.assertIn("到期 27/01/31 (48天)", self.win.kiro_bar_rows[1]["info"].cget("text"))
+        self.assertEqual(self.win.kiro_bar_rows[2]["label"].cget("text"), "Trial")
+        self.assertIn("0/500", self.win.kiro_bar_rows[2]["info"].cget("text"))
+
+        self.win._set_template("ring")
+        self.root.update()
+        self.assertTrue(self.win.kiro_rings.winfo_ismapped())
+        self.assertFalse(self.win.kiro_bars.winfo_ismapped())
+        self.assertEqual(len(self.win.kiro_ring_items), 3)
+        self.assertEqual(self.win.kiro_ring_items[0]["canvas"].itemcget("percent", "text"), "81%")
+        self.assertEqual(self.win.kiro_ring_items[0]["value"].cget("text"), "9.5/50")
+        self.assertIn("26/11/01", self.win.kiro_ring_items[0]["reset"].cget("text"))
+        self.assertEqual(self.win.kiro_ring_items[1]["canvas"].itemcget("percent", "text"), "99%")
+        self.assertEqual(self.win.kiro_ring_items[1]["value"].cget("text"), "33.72/10000")
+        self.assertEqual(self.win.kiro_ring_items[2]["canvas"].itemcget("percent", "text"), "100%")
+
         # 兼容仅含 remaining 与 total 的旧版快照
         self.win._update_ui_safe({"kiro": {"ok": True, "remaining": 40.5, "total": 50, "reset": "2026-11-01", "status": "ok"}})
-        self.assertEqual(self.win.lbl_kiro_balance.cget("text"), "套餐已用 9.5 / 50 credits")
+        self.root.update()
+        self.assertEqual(len(self.win.kiro_bar_rows), 1)
+        self.assertIn("9.5/50", self.win.kiro_bar_rows[0]["info"].cget("text"))
+        self.assertEqual(len(self.win.kiro_ring_items), 1)
+        self.assertEqual(self.win.kiro_ring_items[0]["value"].cget("text"), "9.5/50")
+
         self.win._update_ui_safe({"kiro": {"ok": False, "raw_status": "查询超时"}})
-        self.assertEqual(self.win.lbl_kiro_balance.cget("text"), "查询超时")
+        self.root.update()
+        self.assertEqual(self.win.kiro_bar_rows, [])
+        self.assertEqual(self.win.kiro_ring_items, [])
+        self.assertEqual(self.win.lbl_kiro_error.cget("text"), "查询超时")
+        self.assertEqual(self.win.lbl_kiro_ring_error.cget("text"), "查询超时")
 
     def test_schedule_refresh_defers_and_refresh_prevents_overlap(self):
         with patch.object(self.win, "refresh") as mock_refresh, \

@@ -44,8 +44,6 @@ def _full_sample_snapshot() -> dict:
             "rows": [
                 {"key": "gemini_5h", "label": "Gem 5h", "remaining_percent": 82, "reset": "21:10", "status": "ok"},
                 {"key": "gemini_wk", "label": "Gem Wk", "remaining_percent": 65, "reset": "11/28 08:00", "status": "ok"},
-                {"key": "claude_5h", "label": "Cld 5h", "remaining_percent": 25, "reset": "20:45", "status": "warn"},
-                {"key": "claude_wk", "label": "Cld Wk", "remaining_percent": 40, "reset": "11/29 12:00", "status": "ok"},
             ],
         },
         "codex": {
@@ -79,6 +77,24 @@ def _full_sample_snapshot() -> dict:
             "remaining": 529.62,
             "total": 2000,
             "reset": "2026-11-01",
+            "bonuses": [
+                {
+                    "name": "Kiro re:Invent bonus credits",
+                    "short_name": "re:Invent",
+                    "used": 33.72,
+                    "total": 10000,
+                    "expires_in_days": 48,
+                    "expires_on": "2027-01-31",
+                },
+                {
+                    "name": "Trial credits",
+                    "short_name": "Trial",
+                    "used": 0,
+                    "total": 500,
+                    "expires_in_days": 352,
+                    "expires_on": "2027-12-01",
+                },
+            ],
             "status": "ok",
             "raw_status": "",
         },
@@ -240,18 +256,18 @@ class TestRlcdCastRendering(unittest.TestCase):
         snap_ok["deepseek"] = {"ok": True, "balance": 437.66, "symbol": "¥", "status": "ok"}
 
         bar_ok = rlcd_cast.render_rlcd_image(snap_ok, template="bar").convert("L")
-        # 全 ok 时 ANTIGRAVITY 与 CODEX 标题行右侧均保持留白（无 OK 框、无独立重置卡字样）
+        # 全 ok 时 ANTIGRAVITY 与 CODEX 标题行右侧均保持留白（无 OK 框）
         ag_top_right = [bar_ok.getpixel((x, y)) for y in range(31, 49) for x in range(340, 392)]
         self.assertTrue(all(px == 255 for px in ag_top_right))
-        cx_top_right = [bar_ok.getpixel((x, y)) for y in range(149, 166) for x in range(300, 392)]
+        cx_top_right = [bar_ok.getpixel((x, y)) for y in range(103, 120) for x in range(300, 392)]
         self.assertTrue(all(px == 255 for px in cx_top_right))
 
-        # bar 底栏应为左 DEEPSEEK | 右 KIRO（中间 x=178 垂直分隔线，标题行无多余 OK 徽章）
-        div_pixels = [bar_ok.getpixel((178, y)) for y in range(252, 292)]
+        # bar 底栏应为左 DEEPSEEK (x=8..104) | 右 KIRO (x=120..392)，分隔线在 x=112
+        div_pixels = [bar_ok.getpixel((112, y)) for y in range(198, 292)]
         self.assertTrue(all(px == 0 for px in div_pixels))
-        ds_val_region = [bar_ok.getpixel((x, y)) for y in range(266, 294) for x in range(8, 170)]
+        ds_val_region = [bar_ok.getpixel((x, y)) for y in range(214, 294) for x in range(8, 104)]
         self.assertTrue(any(px == 0 for px in ds_val_region))
-        kr_val_region = [bar_ok.getpixel((x, y)) for y in range(266, 294) for x in range(188, 392)]
+        kr_val_region = [bar_ok.getpixel((x, y)) for y in range(214, 294) for x in range(120, 392)]
         self.assertTrue(any(px == 0 for px in kr_val_region))
 
         # 非 ok 告警状态仍应绘制黑底白字提示徽章
@@ -261,17 +277,19 @@ class TestRlcdCastRendering(unittest.TestCase):
         ag_warn_right = [bar_warn.getpixel((x, y)) for y in range(31, 49) for x in range(340, 392)]
         self.assertTrue(any(px == 0 for px in ag_warn_right))
 
-        # 模板 2 (ring)：CODEX 标题行右侧无多余文本，右栏上 DEEPSEEK / 下 KIRO
+        # 模板 2 (ring)：上半区并排 ANTIGRAVITY | CODEX，下半区左 DEEPSEEK | 右 KIRO
         ring_ok = rlcd_cast.render_rlcd_image(snap_ok, template="ring").convert("L")
         self.assertEqual(ring_ok.size, (400, 300))
-        ring_cx_right = [ring_ok.getpixel((x, y)) for y in range(157, 174) for x in range(140, 244)]
+        ring_cx_right = [ring_ok.getpixel((x, y)) for y in range(31, 48) for x in range(290, 392)]
         self.assertTrue(all(px == 255 for px in ring_cx_right))
-        ring_ds_right = [ring_ok.getpixel((x, y)) for y in range(180, 218) for x in range(265, 392)]
-        self.assertTrue(any(px == 0 for px in ring_ds_right))
-        ring_div = [ring_ok.getpixel((x, 224)) for x in range(260, 392)]
-        self.assertTrue(any(px == 0 for px in ring_div))
-        ring_kr_bottom = [ring_ok.getpixel((x, y)) for y in range(248, 294) for x in range(265, 392)]
-        self.assertTrue(any(px == 0 for px in ring_kr_bottom))
+        ring_top_div = [ring_ok.getpixel((200, y)) for y in range(36, 178)]
+        self.assertTrue(all(px == 0 for px in ring_top_div))
+        ring_bottom_div = [ring_ok.getpixel((112, y)) for y in range(191, 292)]
+        self.assertTrue(all(px == 0 for px in ring_bottom_div))
+        ring_ds_val = [ring_ok.getpixel((x, y)) for y in range(207, 294) for x in range(8, 104)]
+        self.assertTrue(any(px == 0 for px in ring_ds_val))
+        ring_kr_val = [ring_ok.getpixel((x, y)) for y in range(207, 294) for x in range(120, 392)]
+        self.assertTrue(any(px == 0 for px in ring_kr_val))
 
     def test_kiro_states_render_cleanly_in_both_templates(self):
         self.assertEqual(
@@ -313,8 +331,8 @@ class TestRlcdCastRendering(unittest.TestCase):
         snap["antigravity"]["rows"][0]["remaining_percent"] = 100
         ring_img = rlcd_cast.render_rlcd_image(snap, template="ring").convert("L")
 
-        # 校验第一个 100% 圆环（中心 x=52, y=84, 直径 64）顶部环壁连续黑像素厚度 >= 8
-        col_vals = [ring_img.getpixel((52, y)) for y in range(48, 72)]
+        # 校验第一个 100% 圆环（中心 x=54, y=83, 直径 60）顶部环壁连续黑像素厚度 >= 8
+        col_vals = [ring_img.getpixel((54, y)) for y in range(49, 68)]
         max_run = 0
         cur_run = 0
         for px in col_vals:
@@ -326,7 +344,7 @@ class TestRlcdCastRendering(unittest.TestCase):
         self.assertGreaterEqual(max_run, 8)
 
         # 圆环中心文字区域（100%）应同时存在黑色文字像素和白色背景留白
-        center_pixels = [ring_img.getpixel((x, y)) for y in range(74, 94) for x in range(36, 68)]
+        center_pixels = [ring_img.getpixel((x, y)) for y in range(73, 93) for x in range(38, 70)]
         self.assertTrue(any(px == 0 for px in center_pixels))
         self.assertTrue(any(px == 255 for px in center_pixels))
 
@@ -339,8 +357,6 @@ class TestRlcdCastRendering(unittest.TestCase):
                 "rows": [
                     {"label": "Gem 5h", "remaining_percent": 93, "reset": "14:24"},
                     {"label": "Gem Wk", "remaining_percent": 96, "reset": "12/01 04:24"},
-                    {"label": "Cld 5h", "remaining_percent": 100, "reset": "17:25"},
-                    {"label": "Cld Wk", "remaining_percent": 100, "reset": "12/01 12:25"},
                 ],
             },
             "codex": {
@@ -371,9 +387,9 @@ class TestRlcdCastRendering(unittest.TestCase):
         self.assertIn("Gem Wk", captured_texts)
         self.assertFalse(any(t.startswith("Gem") and "..." in t for t in captured_texts))
 
-        # 检查全部 6 条进度条（ANTIGRAVITY 4 行 + CODEX 2 行）顶部边线拥有完全相同的起止 X 坐标
+        # 检查全部 4 条进度条（ANTIGRAVITY 2 行 + CODEX 2 行）顶部边线拥有完全相同的起止 X 坐标
         rendered = rlcd_cast.render_rlcd_image(snap, template="bar").convert("L")
-        bar_top_ys = (56, 79, 102, 125, 174, 198)
+        bar_top_ys = (56, 79, 127, 151)
         bounds: list[tuple[int, int]] = []
         for by in bar_top_ys:
             # 识别横向连续黑线（长度 >= 60 像素）的准确起止 X 坐标，避免左右文本像素干扰
@@ -392,6 +408,132 @@ class TestRlcdCastRendering(unittest.TestCase):
             self.assertEqual(len(runs), 1, f"进度条 y={by} 顶框线异常: {runs}")
             bounds.append(runs[0])
         self.assertEqual(len(set(bounds)), 1, f"进度条起止坐标不一致: {bounds}")
+
+    def test_kiro_multiple_bonuses_render_without_truncation_in_both_templates(self):
+        snap = _full_sample_snapshot()
+        snap["deepseek"] = {"ok": True, "balance": 425.79, "symbol": "¥", "status": "ok"}
+        snap["kiro"] = {
+            "ok": True,
+            "used": 985,
+            "remaining": 0,
+            "total": 985,
+            "reset": "2027-01-01",
+            "status": "ok",
+            "bonuses": [
+                {"name": "Kiro re:Invent bonus credits", "short_name": "re:Invent", "used": 33.72, "total": 10000, "expires_in_days": 48, "expires_on": "2027-01-31"},
+                {"name": "Trial credits", "short_name": "Trial", "used": 0, "total": 500, "expires_in_days": 352, "expires_on": "2027-12-01"},
+            ],
+        }
+
+        # 1. bar 模式：KIRO 区以四列进度条展示套餐 + Bonus，不截断
+        img_bar = Image.new("L", (400, 300), rlcd_cast.WHITE)
+        draw_bar = rlcd_cast.ImageDraw.Draw(img_bar)
+        cap_bar: list[str] = []
+        orig_bar_text = draw_bar.text
+
+        def spy_bar_text(xy, text, *args, **kwargs):
+            cap_bar.append(str(text))
+            return orig_bar_text(xy, text, *args, **kwargs)
+
+        with patch.object(draw_bar, "text", side_effect=spy_bar_text):
+            rlcd_cast._draw_bar_template(draw_bar, 400, 300, snap)
+
+        for expected in ("¥425.79", "套餐", "985/985", "27/01/01", "赠送", "33.72/10000", "27/01/31", "试用", "0/500", "27/12/01"):
+            self.assertIn(expected, cap_bar)
+        self.assertFalse(any("..." in t for t in cap_bar), f"Unexpected bar truncation: {cap_bar}")
+        bar_img = img_bar.convert("L")
+        kiro_bar_box = [bar_img.getpixel((x, y)) for y in range(214, 294) for x in range(150, 230)]
+        self.assertTrue(any(px == 0 for px in kiro_bar_box))
+
+        # 最坏大额数字（9999.99/10000）与多条赠送（赠1/赠2）仍能完整容纳并留出足够进度条宽度
+        big_snap = _full_sample_snapshot()
+        big_snap["deepseek"] = {"ok": True, "balance": 425.79, "symbol": "¥", "status": "ok"}
+        big_snap["kiro"] = {
+            "ok": True,
+            "used": 985,
+            "remaining": 0,
+            "total": 985,
+            "reset": "2027-01-01",
+            "status": "ok",
+            "bonuses": [
+                {"name": "Kiro re:Invent bonus credits", "short_name": "re:Invent", "used": 9999.99, "total": 10000, "expires_in_days": 48, "expires_on": "2027-01-31"},
+                {"name": "Promo credits", "short_name": "Promo", "used": 12.5, "total": 1000, "expires_in_days": 90, "expires_on": "2027-03-14"},
+                {"name": "Trial credits", "short_name": "Trial", "used": 0, "total": 500, "expires_in_days": 352, "expires_on": "2027-12-01"},
+            ],
+        }
+        img_big = Image.new("L", (400, 300), rlcd_cast.WHITE)
+        draw_big = rlcd_cast.ImageDraw.Draw(img_big)
+        cap_big: list[str] = []
+        bar_widths: list[int] = []
+        orig_big_text = draw_big.text
+        orig_rect = draw_big.rectangle
+
+        def spy_big_text(xy, text, *args, **kwargs):
+            cap_big.append(str(text))
+            return orig_big_text(xy, text, *args, **kwargs)
+
+        def spy_rect(xy, *args, **kwargs):
+            if len(xy) == 4 and xy[0] >= 120 and xy[1] >= 210 and kwargs.get("outline") == rlcd_cast.BLACK:
+                bar_widths.append(xy[2] - xy[0] + 1)
+            return orig_rect(xy, *args, **kwargs)
+
+        with patch.object(draw_big, "text", side_effect=spy_big_text), \
+             patch.object(draw_big, "rectangle", side_effect=spy_rect):
+            rlcd_cast._draw_bar_template(draw_big, 400, 300, big_snap)
+
+        for expected in ("套餐", "985/985", "赠1", "9999.99/10000", "27/01/31", "赠2", "12.5/1000", "27/03/14", "试用", "0/500", "27/12/01"):
+            self.assertIn(expected, cap_big)
+        self.assertFalse(any("..." in t for t in cap_big), f"Unexpected big bar truncation: {cap_big}")
+        self.assertEqual(len(bar_widths), 4)
+        self.assertGreaterEqual(min(bar_widths), 80)
+
+        # ring 模式下也验证大额 9999.99/10000 不截断
+        img_big_ring = Image.new("L", (400, 300), rlcd_cast.WHITE)
+        draw_big_ring = rlcd_cast.ImageDraw.Draw(img_big_ring)
+        cap_big_ring: list[str] = []
+        orig_br_text = draw_big_ring.text
+        big_snap["kiro"]["bonuses"] = [big_snap["kiro"]["bonuses"][0], big_snap["kiro"]["bonuses"][2]]
+        with patch.object(draw_big_ring, "text", side_effect=lambda xy, txt, *a, **kw: (cap_big_ring.append(str(txt)), orig_br_text(xy, txt, *a, **kw))[1]):
+            rlcd_cast._draw_ring_template(draw_big_ring, 400, 300, big_snap)
+        self.assertIn("9999.99/10000", cap_big_ring)
+        self.assertFalse(any("..." in t for t in cap_big_ring), f"Unexpected big ring truncation: {cap_big_ring}")
+
+        # 2. ring 模式：KIRO 区以并排圆环展示 0% / 99% / 100% + 名称/数值/到期日期
+        img_ring = Image.new("L", (400, 300), rlcd_cast.WHITE)
+        draw_ring = rlcd_cast.ImageDraw.Draw(img_ring)
+        cap_ring: list[str] = []
+        orig_ring_text = draw_ring.text
+
+        def spy_ring_text(xy, text, *args, **kwargs):
+            cap_ring.append(str(text))
+            return orig_ring_text(xy, text, *args, **kwargs)
+
+        with patch.object(draw_ring, "text", side_effect=spy_ring_text):
+            rlcd_cast._draw_ring_template(draw_ring, 400, 300, snap)
+
+        for expected in ("¥425.79", "0%", "99%", "100%", "套餐", "985/985", "27/01/01", "re:Invent", "33.72/10000", "27/01/31", "Trial", "0/500", "27/12/01"):
+            self.assertIn(expected, cap_ring)
+        self.assertFalse(any("..." in t for t in cap_ring), f"Unexpected ring truncation: {cap_ring}")
+        ring_img = img_ring.convert("L")
+        # 校验右侧 3 个 Kiro 圆环中心（x=165, 256, 347）顶部外框均有黑像素
+        for cx_pos in (165, 256, 347):
+            self.assertEqual(ring_img.getpixel((cx_pos, 204)), 0)
+
+        # 3. 超过槽位时自动合并末尾项（ring >= 4 项合并第 3 槽为 +2项）
+        snap["kiro"]["bonuses"].append({"name": "Promo credits", "short_name": "Promo", "used": 10, "total": 100, "expires_in_days": 90, "expires_on": "2027-03-14"})
+        img_overflow = Image.new("L", (400, 300), rlcd_cast.WHITE)
+        draw_ov = rlcd_cast.ImageDraw.Draw(img_overflow)
+        cap_ov: list[str] = []
+        orig_ov_text = draw_ov.text
+
+        def spy_ov_text(xy, text, *args, **kwargs):
+            cap_ov.append(str(text))
+            return orig_ov_text(xy, text, *args, **kwargs)
+
+        with patch.object(draw_ov, "text", side_effect=spy_ov_text):
+            rlcd_cast._draw_ring_template(draw_ov, 400, 300, snap)
+        self.assertIn("+2项", cap_ov)
+        self.assertIn("10/600", cap_ov)
 
 
 class TestRlcdCastPushAndCompatibility(unittest.TestCase):

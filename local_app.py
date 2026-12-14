@@ -126,6 +126,82 @@ def format_reset_credit_details(reset_credits):
     return "\n".join(lines)
 
 
+def _kiro_item_metrics(used, total):
+    """计算单个 Kiro 额度项的剩余百分比、圆环百分比、文本和告警状态。"""
+    if not isinstance(total, (int, float)) or isinstance(total, bool) or total <= 0:
+        return 0, None, "--", "unknown"
+    total_f = float(total)
+    if not isinstance(used, (int, float)) or isinstance(used, bool):
+        return 0, None, f"--/{total_f:g}", "unknown"
+    used_f = max(0.0, float(used))
+    rem_pct = max(0.0, min(100.0, (total_f - used_f) / total_f * 100.0))
+    used_pct = round(min(1.0, used_f / total_f) * 100)
+    status = "hot" if used_pct >= 90 else ("warn" if used_pct >= 70 else "ok")
+    if rem_pct <= 0.0:
+        ring_pct = 0
+    elif used_f <= 0.0:
+        ring_pct = 100
+    elif round(rem_pct) >= 100:
+        ring_pct = 99
+    else:
+        ring_pct = round(rem_pct)
+    return round(rem_pct), ring_pct, f"{used_f:g}/{total_f:g}", status
+
+
+def _format_short_date(date_text: str) -> str:
+    """将 YYYY-MM-DD 转为 YY/MM/DD 短日期（如 2027-01-01 -> 27/01/01）。"""
+    s = str(date_text or "").strip()
+    if len(s) == 10 and s[4] == "-" and s[7] == "-":
+        return f"{s[2:4]}/{s[5:7]}/{s[8:10]}"
+    return s
+
+
+def _collect_kiro_items(kiro: dict) -> list[dict]:
+    """将 Kiro 套餐与各项 Bonus 整理为统一的结构化列表供进度条与圆环复用。"""
+    if not isinstance(kiro, dict) or not kiro.get("ok"):
+        return []
+    total = kiro.get("total")
+    used = kiro.get("used")
+    if used is None and isinstance(total, (int, float)) and isinstance(kiro.get("remaining"), (int, float)):
+        used = max(0, round(float(total) - float(kiro["remaining"]), 2))
+    rem_pct, ring_pct, val_text, item_status = _kiro_item_metrics(used, total)
+    reset_str = str(kiro.get("reset") or "--").strip()
+    short_reset = _format_short_date(reset_str) if reset_str and reset_str != "--" else "--"
+    items = [{
+        "label": "套餐",
+        "remaining_pct": rem_pct,
+        "ring_pct": ring_pct,
+        "value_text": val_text,
+        "date_text": f"重置 {short_reset}",
+        "status": item_status,
+    }]
+    for b in (kiro.get("bonuses") or []):
+        if not isinstance(b, dict):
+            continue
+        name = str(b.get("short_name") or b.get("name") or "Bonus")
+        b_rem, b_ring, b_val, b_status = _kiro_item_metrics(b.get("used"), b.get("total"))
+        expires_on = str(b.get("expires_on") or "--").strip()
+        short_exp = _format_short_date(expires_on) if expires_on and expires_on != "--" else "--"
+        days = b.get("expires_in_days")
+        if short_exp != "--" and isinstance(days, int) and not isinstance(days, bool):
+            date_text = f"到期 {short_exp} ({days}天)"
+        elif short_exp != "--":
+            date_text = f"到期 {short_exp}"
+        elif isinstance(days, int) and not isinstance(days, bool):
+            date_text = f"剩 {days}天"
+        else:
+            date_text = ""
+        items.append({
+            "label": name,
+            "remaining_pct": b_rem,
+            "ring_pct": b_ring,
+            "value_text": b_val,
+            "date_text": date_text,
+            "status": b_status,
+        })
+    return items
+
+
 # ── 主窗口类 ──────────────────────────────────────────────────────────────────
 
 # Windows DPI 感知 — 必须在 tk.Tk() 之前设置
@@ -302,13 +378,17 @@ class Quote0Window:
         if template == "ring":
             self.ag_bars.pack_forget()
             self.codex_bars.pack_forget()
+            self.kiro_bars.pack_forget()
             self.ag_rings.pack(fill="x")
             self.codex_rings.pack(fill="x", before=self.lbl_reset_credits)
+            self.kiro_rings.pack(fill="x")
         else:
             self.ag_rings.pack_forget()
             self.codex_rings.pack_forget()
+            self.kiro_rings.pack_forget()
             self.ag_bars.pack(fill="x")
             self.codex_bars.pack(fill="x", before=self.lbl_reset_credits)
+            self.kiro_bars.pack(fill="x")
         self._fit_window()
         if self._last_snapshot and self._rlcd_config.enabled and self._rlcd_config.template == "sync":
             self._push_rlcd_async(self._last_snapshot)
@@ -414,6 +494,33 @@ class Quote0Window:
             item["reset"].config(text=str(cx.get(f"{prefix}_reset") or "--") if cx.get("ok") else "--")
             self._draw_ring(item["canvas"], remaining, cx.get("status", "unknown"))
 
+        kiro = snapshot.get("kiro", {})
+        for child in self.kiro_rings_grid.winfo_children():
+            child.destroy()
+        self.kiro_ring_items = []
+        if kiro.get("ok"):
+            self._set_ring_error(self.lbl_kiro_ring_error, "")
+            items = _collect_kiro_items(kiro)
+            cols = min(3, max(1, len(items)))
+            for idx, item in enumerate(items):
+                cell = tk.Frame(self.kiro_rings_grid, bg=BG_COLOR)
+                cell.grid(row=idx // cols, column=idx % cols, padx=6, pady=3, sticky="n")
+                self.kiro_rings_grid.grid_columnconfigure(idx % cols, weight=1)
+                canvas = tk.Canvas(cell, bg=BG_COLOR, highlightthickness=0, bd=0)
+                canvas.pack()
+                self._draw_ring(canvas, item["ring_pct"], item["status"])
+                lbl_name = tk.Label(cell, text=item["label"], font=self.font_label, bg=BG_COLOR, fg=FG_COLOR)
+                lbl_name.pack()
+                lbl_val = tk.Label(cell, text=item["value_text"], font=self.font_small,
+                                   bg=BG_COLOR, fg=status_color(item["status"]))
+                lbl_val.pack()
+                lbl_rst = tk.Label(cell, text=item["date_text"], font=self.font_hint, bg=BG_COLOR, fg=FG_DIM)
+                lbl_rst.pack()
+                self.kiro_ring_items.append({"canvas": canvas, "label": lbl_name, "value": lbl_val, "reset": lbl_rst})
+        else:
+            kr_error = str(kiro.get("raw_status") or "暂无数据") if kiro else ""
+            self._set_ring_error(self.lbl_kiro_ring_error, kr_error)
+
     def _set_ring_error(self, label, text):
         """仅在出错时占用错误提示行。"""
         label.config(text=text)
@@ -465,26 +572,24 @@ class Quote0Window:
         self.ag_bars.pack(fill="x")
 
         self.ag_rows = []
-        for idx, default_label in enumerate(("Gem 5h", "Gem Wk", "Cld 5h", "Cld Wk")):
-            row_frame = tk.Frame(self.ag_bars, bg=BG_COLOR)
-            row_frame.pack(fill="x", pady=(2 if idx == 0 else 4, 0))
+        for idx, default_label in enumerate(("Gem 5h", "Gem Wk")):
+            pady_top = 2 if idx == 0 else 4
+            lbl_label = tk.Label(self.ag_bars, text=default_label, font=self.font_data,
+                                 bg=BG_COLOR, fg=FG_COLOR, anchor="w")
+            lbl_label.grid(row=idx, column=0, sticky="w", pady=(pady_top, 0))
 
-            lbl_label = tk.Label(row_frame, text=default_label, font=self.font_data,
-                                 bg=BG_COLOR, fg=FG_COLOR, anchor="w", width=7)
-            lbl_label.pack(side="left")
-
-            canvas = tk.Canvas(row_frame, height=14, width=165, bg=BAR_BG,
+            canvas = tk.Canvas(self.ag_bars, height=14, width=165, bg=BAR_BG,
                                highlightthickness=0, bd=0)
-            canvas.pack(side="left", padx=(4, 4))
+            canvas.grid(row=idx, column=1, sticky="w", padx=(4, 4), pady=(pady_top, 0))
 
-            lbl_info = tk.Label(row_frame, text="--% / --", font=self.font_data,
+            lbl_info = tk.Label(self.ag_bars, text="--% / --", font=self.font_data,
                                 bg=BG_COLOR, fg=FG_COLOR, anchor="e")
-            lbl_info.pack(side="left")
+            lbl_info.grid(row=idx, column=2, sticky="w", pady=(pady_top, 0))
 
             self.ag_rows.append({"label": lbl_label, "canvas": canvas, "info": lbl_info})
 
         self.ag_rings, self.ag_ring_items, self.lbl_ag_ring_error = self._build_ring_group(
-            self.ag_body, ("Gem 5h", "Gem Wk", "Cld 5h", "Cld Wk"))
+            self.ag_body, ("Gem 5h", "Gem Wk"))
 
         self._bind_collapsible("antigravity", "ANTIGRAVITY", self.lbl_ag_title, self.ag_body)
 
@@ -580,7 +685,7 @@ class Quote0Window:
 
         self._bind_collapsible("deepseek", "DEEPSEEK", self.lbl_ds_title, self.ds_body)
 
-        # ── KIRO 区域：显示套餐已用 credits 和重置日期 ───────────────────────
+        # ── KIRO 区域：按进度条（bar）/ 圆环（ring）展示套餐及多种 Bonus ─────
         self.ds_kiro_divider = tk.Frame(self.root, height=1, bg=DIVIDER)
         self.ds_kiro_divider.pack(fill="x", padx=pad, pady=2)
         self.kiro_frame = tk.Frame(self.root, bg=BG_COLOR)
@@ -590,12 +695,22 @@ class Quote0Window:
         self.lbl_kiro_title.pack(anchor="w")
         self.kiro_body = tk.Frame(self.kiro_frame, bg=BG_COLOR)
         self.kiro_body.pack(fill="x")
-        self.lbl_kiro_balance = tk.Label(self.kiro_body, text="-- / -- credits", font=self.font_data,
-                                         bg=BG_COLOR, fg=FG_COLOR, anchor="w")
-        self.lbl_kiro_balance.pack(anchor="w")
-        self.lbl_kiro_reset = tk.Label(self.kiro_body, text="重置 --", font=self.font_small,
-                                       bg=BG_COLOR, fg=FG_DIM, anchor="w")
-        self.lbl_kiro_reset.pack(anchor="w")
+
+        self.kiro_bars = tk.Frame(self.kiro_body, bg=BG_COLOR)
+        self.kiro_bars.pack(fill="x")
+        self.lbl_kiro_error = tk.Label(self.kiro_bars, text="套餐 -- / --", font=self.font_data,
+                                       bg=BG_COLOR, fg=FG_COLOR, anchor="w")
+        self.lbl_kiro_error.pack(anchor="w", pady=(2, 0))
+        self.kiro_bars_grid = tk.Frame(self.kiro_bars, bg=BG_COLOR)
+        self.kiro_bar_rows = []
+
+        self.kiro_rings = tk.Frame(self.kiro_body, bg=BG_COLOR)
+        self.lbl_kiro_ring_error = tk.Label(self.kiro_rings, text="", font=self.font_small,
+                                            bg=BG_COLOR, fg=FG_HOT, anchor="w")
+        self.kiro_rings_grid = tk.Frame(self.kiro_rings, bg=BG_COLOR)
+        self.kiro_rings_grid.pack(fill="x")
+        self.kiro_ring_items = []
+
         self._bind_collapsible("kiro", "KIRO", self.lbl_kiro_title, self.kiro_body)
 
         # 底部显示快捷键，字号随主界面缩放。
@@ -804,7 +919,7 @@ class Quote0Window:
         status_text = f"{ag_dot} A  {cx_dot} C  {ds_dot} D"
         self.lbl_status.config(text=status_text, fg=status_color(worst_st))
 
-        # Antigravity 四行（Gem 5h / Gem Wk / Cld 5h / Cld Wk）
+        # Antigravity 两行（Gem 5h / Gem Wk）
         if ag.get("ok"):
             ag_data_rows = ag.get("rows", [])
             for idx, widget in enumerate(self.ag_rows):
@@ -884,30 +999,46 @@ class Quote0Window:
             self.lbl_ds_status.config(text="ERR", fg=FG_HOT)
             self.lbl_ds_status.pack(anchor="e")
 
-        # Kiro 显示套餐已消耗 / 总数；兼容旧快照缺省 used 时按 total - remaining 反算
+        # Kiro 进度条与圆环列表统一更新
         kiro = snapshot.get("kiro", {})
-        if kiro.get("ok"):
-            total = kiro["total"]
-            used = kiro.get("used")
-            if used is None and kiro.get("remaining") is not None:
-                used = max(0, round(total - kiro["remaining"], 2))
-            if used is not None:
-                self.lbl_kiro_balance.config(
-                    text=f"套餐已用 {used:g} / {total:g} credits",
-                    fg=status_color(kiro.get("status", "unknown")),
-                )
-            else:
-                self.lbl_kiro_balance.config(
-                    text=f"套餐已用 -- / {total:g} credits",
-                    fg=status_color(kiro.get("status", "unknown")),
-                )
-            self.lbl_kiro_reset.config(text=f"重置 {kiro.get('reset', '--')}", fg=FG_DIM)
-        else:
-            self.lbl_kiro_balance.config(text=kiro.get("raw_status", "暂无数据"), fg=FG_HOT)
-            self.lbl_kiro_reset.config(text="重置 --", fg=FG_DIM)
+        self._update_kiro_bars(kiro)
 
         self._last_snapshot = snapshot
         self._update_rings(snapshot)
+
+    def _update_kiro_bars(self, kiro):
+        """动态渲染 Kiro 进度条模式下的套餐与 Bonus 进度行。"""
+        for child in self.kiro_bars_grid.winfo_children():
+            child.destroy()
+        self.kiro_bar_rows = []
+
+        items = _collect_kiro_items(kiro) if isinstance(kiro, dict) else []
+        if not items:
+            self.kiro_bars_grid.pack_forget()
+            raw = kiro.get("raw_status", "暂无数据") if isinstance(kiro, dict) else "暂无数据"
+            fg = FG_DIM if raw == "查询中..." else FG_HOT
+            self.lbl_kiro_error.config(text=raw, fg=fg)
+            self.lbl_kiro_error.pack(anchor="w", pady=(2, 0))
+            return
+
+        self.lbl_kiro_error.pack_forget()
+        self.kiro_bars_grid.pack(fill="x")
+        for idx, item in enumerate(items):
+            pady_top = 2 if idx == 0 else 4
+            lbl_label = tk.Label(self.kiro_bars_grid, text=item["label"], font=self.font_data,
+                                 bg=BG_COLOR, fg=FG_COLOR, anchor="w")
+            lbl_label.grid(row=idx, column=0, sticky="w", pady=(pady_top, 0))
+
+            canvas = tk.Canvas(self.kiro_bars_grid, height=14, width=165, bg=BAR_BG,
+                               highlightthickness=0, bd=0)
+            canvas.grid(row=idx, column=1, sticky="w", padx=(4, 4), pady=(pady_top, 0))
+            self._draw_bar(canvas, item["remaining_pct"], item["status"])
+
+            info_text = f"{item['value_text']}  {item['date_text']}".strip()
+            lbl_info = tk.Label(self.kiro_bars_grid, text=info_text, font=self.font_data,
+                                bg=BG_COLOR, fg=status_color(item["status"]), anchor="w")
+            lbl_info.grid(row=idx, column=2, sticky="w", pady=(pady_top, 0))
+            self.kiro_bar_rows.append({"label": lbl_label, "canvas": canvas, "info": lbl_info})
 
     def _display_reset_credits(self, credits):
         """卡片数量沿用正文大小，到期明细使用较小字号。"""
@@ -920,10 +1051,20 @@ class Quote0Window:
             self.lbl_reset_expiry.pack_forget()
 
     def _draw_bar(self, canvas: tk.Canvas, percent: int, status: str):
-        """在 Canvas 上绘制进度条。"""
+        """在 Canvas 上绘制进度条；未布局完成前按配置尺寸绘制防 1px 塌陷。"""
         canvas.delete("all")
-        w = canvas.winfo_width() or 120
-        h = canvas.winfo_height() or 14
+        w = canvas.winfo_width()
+        if w <= 1:
+            try:
+                w = int(float(canvas.cget("width") or 120))
+            except (TypeError, ValueError):
+                w = 120
+        h = canvas.winfo_height()
+        if h <= 1:
+            try:
+                h = int(float(canvas.cget("height") or 14))
+            except (TypeError, ValueError):
+                h = 14
 
         fill_w = int((w - 2) * max(0, min(100, percent)) / 100)
         color = bar_color(status)

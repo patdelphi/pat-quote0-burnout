@@ -13,6 +13,7 @@ from __future__ import annotations
 import io
 import math
 import os
+import re
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -269,8 +270,9 @@ def _draw_ring(
     remaining_pct: Optional[float],
     label_font: Optional[ImageFont.ImageFont] = None,
     stroke_width: int = 8,
+    pct_text_override: Optional[str] = None,
 ) -> None:
-    """绘制适用于 1-bit 单色屏的加粗圆环进度图（2px 轨道外圈 + 8px 加粗黑色剩余弧线）。"""
+    """绘制适用于 1-bit 单色屏的加粗圆环进度图（2px 轨道外圈 + 加粗黑色剩余弧线）。"""
     r = diameter // 2
     outer = (cx - r, cy - r, cx + r, cy + r)
     # 2px 实线轨道提升在 1-bit 屏幕上的轮廓清晰度
@@ -283,9 +285,9 @@ def _draw_ring(
             # PIL arc 按顺时针从 3 点钟方向计算角度，顶部 12 点钟为 -90°
             extent = 3.6 * val
             draw.arc(outer, start=-90, end=-90 + extent, fill=BLACK, width=stroke_width)
-        pct_text = _fmt_pct(val)
+        pct_text = pct_text_override if pct_text_override is not None else _fmt_pct(val)
     else:
-        pct_text = "--%"
+        pct_text = pct_text_override if pct_text_override is not None else "--%"
     if label_font is None:
         label_font = _get_font(15 if len(pct_text) <= 3 else 13)
     bbox = draw.textbbox((0, 0), pct_text, font=label_font)
@@ -349,6 +351,14 @@ def _format_deepseek_display(ds: Any) -> tuple[str, str]:
     return str(ds.get("raw_status") or "error"), "ERR"
 
 
+def _format_short_date(date_text: str) -> str:
+    """将 YYYY-MM-DD 转为 YY/MM/DD 短日期（如 2027-01-01 -> 27/01/01）。"""
+    s = str(date_text or "").strip()
+    if len(s) == 10 and s[4] == "-" and s[7] == "-":
+        return f"{s[2:4]}/{s[5:7]}/{s[8:10]}"
+    return s
+
+
 def _format_kiro_display(kiro: Any) -> tuple[str, str, str, str]:
     """整理 Kiro 套餐已消耗/总额文本、完整/精简重置时间与状态标签。"""
     if not isinstance(kiro, Mapping) or not kiro:
@@ -368,9 +378,10 @@ def _format_kiro_display(kiro: Any) -> tuple[str, str, str, str]:
         reset_raw = str(kiro.get("reset") or "").strip()
         if reset_raw and reset_raw != "--":
             prefix = "重置 " if _FONT_HAS_CJK else "RST "
-            reset_full = f"{prefix}{reset_raw}"
-            if len(reset_raw) == 10 and reset_raw[4] == "-" and reset_raw[7] == "-":
-                reset_short = f"{prefix}{reset_raw[5:]}"
+            short_reset = _format_short_date(reset_raw)
+            reset_full = f"{prefix}{short_reset}"
+            if len(short_reset) == 8 and short_reset[2] == "/" and short_reset[5] == "/":
+                reset_short = f"{prefix}{short_reset[3:]}"
             else:
                 reset_short = reset_full
         else:
@@ -384,6 +395,302 @@ def _format_kiro_display(kiro: Any) -> tuple[str, str, str, str]:
     if raw == "查询中...":
         return "查询中...", "", "", "OK"
     return raw or "error", "", "", "ERR"
+
+
+def _kiro_remaining_and_pct_text(used: Optional[float], total: Optional[float]) -> tuple[Optional[float], str]:
+    """根据已用与总额计算剩余百分比及圆环中心文案（避免轻微消耗显示为 100%）。"""
+    if used is None or total is None or total <= 0:
+        return None, "--%"
+    rem_pct = max(0.0, min(100.0, (total - used) / total * 100.0))
+    if rem_pct <= 0.0:
+        return 0.0, "0%"
+    if used <= 0.0:
+        return 100.0, "100%"
+    rounded = int(round(rem_pct))
+    if rounded >= 100:
+        return rem_pct, "99%"
+    return rem_pct, f"{rounded}%"
+
+
+def _collect_kiro_items(kiro: Any) -> list[dict]:
+    """收集 Kiro 套餐与各项 Bonus 积分，供进度条/圆环双模板共用。"""
+    if not isinstance(kiro, Mapping) or not kiro.get("ok"):
+        return []
+
+    items: list[dict] = []
+    total_raw = kiro.get("total")
+    used_raw = kiro.get("used")
+    rem_raw = kiro.get("remaining")
+    plan_total = float(total_raw) if _is_num(total_raw) and float(total_raw) > 0 else None
+    if _is_num(used_raw):
+        plan_used: Optional[float] = max(0.0, float(used_raw))
+    elif _is_num(rem_raw) and plan_total is not None:
+        plan_used = max(0.0, round(plan_total - float(rem_raw), 2))
+    else:
+        plan_used = None
+
+    plan_rem_pct, plan_pct_txt = _kiro_remaining_and_pct_text(plan_used, plan_total)
+    plan_val = (
+        f"{plan_used:g}/{plan_total:g}"
+        if (plan_used is not None and plan_total is not None)
+        else (f"--/{plan_total:g}" if plan_total is not None else "--")
+    )
+    reset_raw = str(kiro.get("reset") or "").strip()
+    items.append({
+        "kind": "plan",
+        "label": "套餐" if _FONT_HAS_CJK else "Plan",
+        "used": plan_used,
+        "total": plan_total,
+        "remaining_pct": plan_rem_pct,
+        "ring_pct_text": plan_pct_txt,
+        "value": plan_val,
+        "date": _format_short_date(reset_raw) if reset_raw and reset_raw != "--" else "",
+    })
+
+    for entry in (kiro.get("bonuses") or []):
+        if not isinstance(entry, Mapping):
+            continue
+        raw_name = str(entry.get("short_name") or entry.get("name") or "Bonus").strip()
+        short_name = re.sub(r"^\s*Kiro\s+", "", raw_name, flags=re.IGNORECASE)
+        short_name = re.sub(r"\s+(?:bonus\s+)?credits?\s*$", "", short_name, flags=re.IGNORECASE).strip() or raw_name
+        kind = "trial" if ("trial" in short_name.lower() or "trial" in raw_name.lower()) else "bonus"
+
+        b_total_raw = entry.get("total")
+        b_used_raw = entry.get("used")
+        b_total = float(b_total_raw) if _is_num(b_total_raw) and float(b_total_raw) > 0 else None
+        b_used = max(0.0, float(b_used_raw)) if _is_num(b_used_raw) else None
+        b_rem_pct, b_pct_txt = _kiro_remaining_and_pct_text(b_used, b_total)
+        b_val = (
+            f"{b_used:g}/{b_total:g}"
+            if (b_used is not None and b_total is not None)
+            else (f"--/{b_total:g}" if b_total is not None else "--")
+        )
+        expires_on = str(entry.get("expires_on") or "").strip()
+        days = entry.get("expires_in_days")
+        if expires_on and expires_on != "--":
+            exp_text = _format_short_date(expires_on)
+        elif isinstance(days, int) and not isinstance(days, bool):
+            exp_text = f"{days}天" if _FONT_HAS_CJK else f"{days}d"
+        else:
+            exp_text = ""
+
+        items.append({
+            "kind": kind,
+            "label": short_name,
+            "used": b_used,
+            "total": b_total,
+            "remaining_pct": b_rem_pct,
+            "ring_pct_text": b_pct_txt,
+            "value": b_val,
+            "date": exp_text,
+        })
+    return items
+
+
+def _merge_overflow_kiro_items(items: list[dict], max_count: int) -> list[dict]:
+    """超出槽位上限时将末尾项合并汇总，避免截断重要额度信息。"""
+    if len(items) <= max_count or max_count < 2:
+        return items[:max_count]
+    keep = items[: max_count - 1]
+    extra = items[max_count - 1 :]
+    sum_used = sum(e["used"] for e in extra if _is_num(e.get("used")) and _is_num(e.get("total")))
+    sum_total = sum(e["total"] for e in extra if _is_num(e.get("used")) and _is_num(e.get("total")))
+    if sum_total > 0:
+        m_rem_pct, m_pct_txt = _kiro_remaining_and_pct_text(sum_used, sum_total)
+        m_val = f"{round(sum_used, 2):g}/{round(sum_total, 2):g}"
+    else:
+        m_rem_pct, m_pct_txt, m_val = None, "--%", "--"
+    first_date = next((e["date"] for e in extra if e.get("date")), "")
+    merged = {
+        "kind": "more",
+        "label": f"+{len(extra)}项" if _FONT_HAS_CJK else f"+{len(extra)}",
+        "used": sum_used if sum_total > 0 else None,
+        "total": sum_total if sum_total > 0 else None,
+        "remaining_pct": m_rem_pct,
+        "ring_pct_text": m_pct_txt,
+        "value": m_val,
+        "date": first_date,
+    }
+    return keep + [merged]
+
+
+def _compact_bar_kiro_label(item: dict, bonus_count: int, bonus_idx: int) -> str:
+    """为 RLCD bar 模板生成极简行标签，为大额数字和进度条留足宽度。"""
+    kind = item.get("kind", "bonus")
+    if kind == "plan":
+        return "套餐" if _FONT_HAS_CJK else "Plan"
+    if kind == "more":
+        return str(item.get("label") or "")
+    if kind == "trial":
+        return "试用" if _FONT_HAS_CJK else "Trl"
+    if _FONT_HAS_CJK:
+        return "赠送" if bonus_count <= 1 else f"赠{bonus_idx}"
+    return "Bns" if bonus_count <= 1 else f"B{bonus_idx}"
+
+
+def _compact_date_str(date_text: str, date_mode: str) -> str:
+    """按宽度需求压缩 YY/MM/DD 或 YYYY-MM-DD 日期字符串。"""
+    if not date_text or date_mode == "full":
+        return date_text
+    if len(date_text) == 8 and date_text[2] == "/" and date_text[5] == "/":
+        if date_mode == "mm_dd":
+            return date_text[3:]
+        return date_text
+    if len(date_text) == 10 and date_text[4] == "-" and date_text[7] == "-":
+        if date_mode == "short_year":
+            return f"{date_text[2:4]}/{date_text[5:7]}/{date_text[8:10]}"
+        if date_mode == "mm_dd":
+            return f"{date_text[5:7]}/{date_text[8:10]}"
+    return date_text
+
+
+def _draw_bottom_ds_kiro(
+    draw: ImageDraw.ImageDraw,
+    width: int,
+    height: int,
+    top_y: int,
+    ds: Any,
+    kr: Any,
+    mode: str = "bar",
+) -> None:
+    """绘制底栏：左 DEEPSEEK 余额，右 KIRO 按进度条（bar）或圆环（ring）展示套餐与 Bonus。"""
+    pad = 8
+    split_x = 112
+    f_sec = _get_font(14)
+    f_small = _get_font(12)
+
+    draw.line((split_x, top_y + 2, split_x, height - 5), fill=BLACK, width=2)
+
+    # 左栏：DEEPSEEK（width=96px，足够完整放置 ¥425.79 等余额）
+    bal_text, ds_tag = _format_deepseek_display(ds)
+    left_right = split_x - 8
+    left_w = left_right - pad
+    draw.text((pad, top_y), "DEEPSEEK", font=f_sec, fill=BLACK)
+    if ds_tag != "OK":
+        _draw_status_pill(draw, left_right, top_y + 19, ds_tag, f_small, invert_pill=True)
+        val_center_y = height - 22
+        val_sizes: tuple[int, ...] = (20, 18, 16, 14, 12)
+    else:
+        val_center_y = (top_y + 18 + height - 6) // 2
+        val_sizes = (22, 20, 18, 16, 14, 12)
+    _draw_right_aligned_value(draw, left_right, val_center_y, bal_text, val_sizes, left_w)
+
+    # 右栏：KIRO（width=272px）
+    right_x = split_x + 8
+    right_end = width - pad
+    right_w = right_end - right_x
+    kiro_val, _reset_full, _reset_short, kiro_tag = _format_kiro_display(kr)
+    draw.text((right_x, top_y), "KIRO", font=f_sec, fill=BLACK)
+    if kiro_tag not in ("OK", "--"):
+        _draw_status_pill(draw, right_end, top_y - 1, kiro_tag, f_small, invert_pill=True)
+
+    items = _collect_kiro_items(kr)
+    if not items:
+        val_center_y = (top_y + 18 + height - 6) // 2
+        _draw_right_aligned_value(draw, right_end, val_center_y, kiro_val, (26, 24, 21, 18, 15, 13), right_w)
+        return
+
+    if mode == "ring":
+        visible = _merge_overflow_kiro_items(items, max_count=3)
+        n = len(visible)
+        if n == 1:
+            centers, diameter, stroke = (256,), 56, 7
+            ring_cy, f_cap, cap_step, slot_w = top_y + 44, _get_font(12), 14, 180
+        elif n == 2:
+            centers, diameter, stroke = (188, 324), 52, 7
+            ring_cy, f_cap, cap_step, slot_w = top_y + 42, _get_font(12), 14, 132
+        else:
+            centers, diameter, stroke = (165, 256, 347), 48, 6
+            ring_cy, f_cap, cap_step, slot_w = top_y + 41, _get_font(11), 13, 88
+
+        cap_start_y = ring_cy + diameter // 2 + 3
+        for cx_pos, item in zip(centers, visible):
+            pct_txt = item["ring_pct_text"]
+            pct_font = _get_font(12 if len(pct_txt) <= 3 else 10)
+            _draw_ring(
+                draw,
+                cx_pos,
+                ring_cy,
+                diameter,
+                item["remaining_pct"],
+                label_font=pct_font,
+                stroke_width=stroke,
+                pct_text_override=pct_txt,
+            )
+            lines = (item["label"], item["value"], item["date"])
+            for line_idx, raw_line in enumerate(lines):
+                if not raw_line:
+                    continue
+                ly = cap_start_y + line_idx * cap_step
+                f_line = _fit_font(draw, raw_line, (f_cap.size if hasattr(f_cap, "size") else 11, 10), slot_w)
+                safe_line = _truncate_text(draw, raw_line, f_line, slot_w)
+                lb = draw.textbbox((0, 0), safe_line, font=f_line)
+                lw = lb[2] - lb[0]
+                draw.text((cx_pos - lw // 2 - lb[0], ly), safe_line, font=f_line, fill=BLACK)
+        return
+
+    # mode == "bar"：四列进度条（精简名称 + 进度条 + 已用/总额 + 到期/重置日期）
+    visible = _merge_overflow_kiro_items(items, max_count=4)
+    bonus_count = sum(1 for it in visible if it.get("kind") == "bonus")
+    bar_labels: list[str] = []
+    bonus_idx = 0
+    for it in visible:
+        if it.get("kind") == "bonus":
+            bonus_idx += 1
+        bar_labels.append(_compact_bar_kiro_label(it, bonus_count, bonus_idx))
+
+    chosen_rows: list[tuple[str, Optional[float], str, str]] = []
+    f_b = _get_font(12)
+    name_col_w = 24
+    val_right_x = right_end
+    bar_x = right_x + 28
+    bar_w = 44
+
+    for font_sz, d_mode in ((12, "full"), (12, "short_year"), (12, "mm_dd"), (11, "full"), (11, "mm_dd")):
+        cand_f = _get_font(font_sz)
+        cand_rows = [
+            (lbl_s, it["remaining_pct"], it["value"], _compact_date_str(it["date"], d_mode))
+            for lbl_s, it in zip(bar_labels, visible)
+        ]
+        n_w = min(64, max((_tsize(draw, r[0], cand_f)[0] for r in cand_rows), default=24) + 2)
+        d_w = max((_tsize(draw, r[3], cand_f)[0] for r in cand_rows if r[3]), default=0)
+        v_w = max((_tsize(draw, r[2], cand_f)[0] for r in cand_rows), default=0)
+        v_right = (right_end - d_w - 5) if d_w else right_end
+        b_x = right_x + n_w + 4
+        b_w = v_right - v_w - 5 - b_x
+        chosen_rows, f_b, name_col_w, val_right_x, bar_x, bar_w = cand_rows, cand_f, n_w, v_right, b_x, b_w
+        if b_w >= 44:
+            break
+
+    bar_w = max(30, bar_w)
+    list_top = top_y + 21
+    avail_h = max(20, (height - 4) - list_top)
+    if len(chosen_rows) <= 3:
+        step_y = min(26, max(20, avail_h // max(1, len(chosen_rows))))
+        bar_h = 12
+        total_block_h = (len(chosen_rows) - 1) * step_y + bar_h + 2
+        cur_y = list_top + max(0, (avail_h - total_block_h) // 3)
+    else:
+        step_y = min(21, max(17, avail_h // 4))
+        bar_h = 10
+        cur_y = list_top
+
+    for name_s, rem_pct, val_s, exp_s in chosen_rows:
+        safe_name = _truncate_text(draw, name_s, f_b, name_col_w)
+        nb = draw.textbbox((0, 0), safe_name, font=f_b)
+        draw.text((right_x - nb[0], cur_y), safe_name, font=f_b, fill=BLACK)
+
+        _draw_progress_bar(draw, bar_x, cur_y + 1, bar_w, bar_h, rem_pct)
+
+        vb = draw.textbbox((0, 0), val_s, font=f_b)
+        vw = vb[2] - vb[0]
+        draw.text((val_right_x - vw - vb[0], cur_y), val_s, font=f_b, fill=BLACK)
+
+        if exp_s:
+            eb = draw.textbbox((0, 0), exp_s, font=f_b)
+            ew = eb[2] - eb[0]
+            draw.text((right_end - ew - eb[0], cur_y), exp_s, font=f_b, fill=BLACK)
+        cur_y += step_y
 
 
 def _draw_right_aligned_value(
@@ -473,10 +780,10 @@ def _draw_bar_template(draw: ImageDraw.ImageDraw, width: int, height: int, snap:
     ds = snap.get("deepseek", {})
     kr = snap.get("kiro")
 
-    # 预先收集 ANTIGRAVITY 与 CODEX 全部数据行，保证两个区块共享同一套四列网格尺寸
+    # 预先收集 ANTIGRAVITY（仅 Gemini 2 行）与 CODEX 全部数据行，共享四列网格尺寸
     ag_items: list[tuple[str, Optional[float], str, str]] = []
     if ag.get("ok"):
-        for row in (ag.get("rows") or [])[:4]:
+        for row in (ag.get("rows") or [])[:2]:
             rem = row.get("remaining_percent")
             rem_val = float(rem) if _is_num(rem) else None
             ag_items.append((
@@ -533,7 +840,7 @@ def _draw_bar_template(draw: ImageDraw.ImageDraw, width: int, height: int, snap:
             cur_y += step_y
         return cur_y
 
-    # ── 1. ANTIGRAVITY 区（y = 33..145）──────────────────────────────────────
+    # ── 1. ANTIGRAVITY 区（y = 33..97，仅 Gem 5h / Gem Wk）────────────────────
     draw.text((pad, 33), "ANTIGRAVITY", font=f_sec, fill=BLACK)
     ag_tag = _status_tag(ag.get("status", "unknown"), bool(ag.get("ok")))
     if ag_tag != "OK":
@@ -543,78 +850,40 @@ def _draw_bar_template(draw: ImageDraw.ImageDraw, width: int, height: int, snap:
         _draw_section_rows(53, 23, ag_items)
     else:
         err_msg = _truncate_text(draw, f"ERROR: {ag.get('raw_status', 'unavailable')}", f_row, width - pad * 2)
-        draw.text((pad, 63), err_msg, font=f_row, fill=BLACK)
+        draw.text((pad, 60), err_msg, font=f_row, fill=BLACK)
 
     # 分隔线
-    _draw_dashed_line(draw, pad, width - pad, 146)
+    _draw_dashed_line(draw, pad, width - pad, 100)
 
-    # ── 2. CODEX 区（y = 150..242）──────────────────────────────────────────
-    draw.text((pad, 150), "CODEX", font=f_sec, fill=BLACK)
+    # ── 2. CODEX 区（y = 104..187）──────────────────────────────────────────
+    draw.text((pad, 104), "CODEX", font=f_sec, fill=BLACK)
     cx_tag = _status_tag(cx.get("status", "unknown"), bool(cx.get("ok")))
     if cx_tag != "OK":
-        _draw_status_pill(draw, width - pad, 149, cx_tag, f_small, invert_pill=True)
+        _draw_status_pill(draw, width - pad, 103, cx_tag, f_small, invert_pill=True)
     credits_info = cx.get("reset_credits") or {}
     reset_line1, _ = _format_reset_lines(credits_info)
 
     if cx.get("ok"):
-        _draw_section_rows(171, 24, cx_items)
-        # 重置卡张数置于到期前面，按宽度自动挑选最大可完整放下的字号
+        _draw_section_rows(124, 24, cx_items)
         if reset_line1:
             f_reset = _fit_font(draw, reset_line1, (13, 12, 11), width - pad * 2)
-            draw.text((pad, 222), _truncate_text(draw, reset_line1, f_reset, width - pad * 2), font=f_reset, fill=BLACK)
+            draw.text((pad, 171), _truncate_text(draw, reset_line1, f_reset, width - pad * 2), font=f_reset, fill=BLACK)
     else:
         err_msg = _truncate_text(draw, f"ERROR: {cx.get('raw_status', 'unavailable')}", f_row, width - pad * 2)
-        draw.text((pad, 179), err_msg, font=f_row, fill=BLACK)
+        draw.text((pad, 134), err_msg, font=f_row, fill=BLACK)
 
     # 分隔线
-    _draw_dashed_line(draw, pad, width - pad, 244)
+    _draw_dashed_line(draw, pad, width - pad, 190)
 
-    # ── 3. 底栏单行双栏区（y = 246..298）：左 DEEPSEEK | 右 KIRO ────────────
-    split_x = 178
-    draw.line((split_x, 248, split_x, height - 5), fill=BLACK, width=2)
-
-    # 左栏：DEEPSEEK
-    bal_text, ds_tag = _format_deepseek_display(ds)
-    left_right = split_x - 8
-    left_w = left_right - pad
-    draw.text((pad, 247), "DEEPSEEK", font=f_sec, fill=BLACK)
-    if ds_tag != "OK":
-        _draw_status_pill(draw, left_right, 246, ds_tag, f_small, invert_pill=True)
-    _draw_right_aligned_value(draw, left_right, 281, bal_text, (26, 24, 21, 18, 15, 13), left_w)
-
-    # 右栏：KIRO（右上角显示重置日期或状态徽章，下方大字右对齐显示已用/总额）
-    right_x = split_x + 10
-    right_end = width - pad
-    right_w = right_end - right_x
-    kiro_val, reset_full, reset_short, kiro_tag = _format_kiro_display(kr)
-    draw.text((right_x, 247), "KIRO", font=f_sec, fill=BLACK)
-    title_end = right_x + _tsize(draw, "KIRO", f_sec)[0] + 6
-
-    if kiro_tag not in ("OK", "--"):
-        pill_w = _draw_status_pill(draw, right_end, 246, kiro_tag, f_small, invert_pill=True)
-        rst_right = right_end - pill_w - 6
-        avail_rst = rst_right - title_end
-        if reset_short and avail_rst >= 48:
-            safe_rst = _truncate_text(draw, reset_short, f_small, avail_rst)
-            rst_bbox = draw.textbbox((0, 0), safe_rst, font=f_small)
-            rw = rst_bbox[2] - rst_bbox[0]
-            draw.text((rst_right - rw - rst_bbox[0], 247), safe_rst, font=f_small, fill=BLACK)
-    elif reset_full:
-        avail_rst = right_end - title_end
-        rst_cand = reset_full if _tsize(draw, reset_full, f_small)[0] <= avail_rst else reset_short
-        safe_rst = _truncate_text(draw, rst_cand, f_small, avail_rst)
-        rst_bbox = draw.textbbox((0, 0), safe_rst, font=f_small)
-        rw = rst_bbox[2] - rst_bbox[0]
-        draw.text((right_end - rw - rst_bbox[0], 247), safe_rst, font=f_small, fill=BLACK)
-
-    _draw_right_aligned_value(draw, right_end, 281, kiro_val, (26, 24, 21, 18, 15, 13), right_w)
+    # ── 3. 底栏双栏区（y = 194..298）：左 DEEPSEEK (96px) | 右 KIRO 进度条 (272px) ──
+    _draw_bottom_ds_kiro(draw, width, height, top_y=194, ds=ds, kr=kr, mode="bar")
 
 
 def _draw_ring_template(draw: ImageDraw.ImageDraw, width: int, height: int, snap: Mapping[str, Any]) -> None:
-    """在 400×300 上绘制大字与加粗圆环风格（ring）完整面板。"""
+    """在 400×300 上绘制并排双圆环风格（上：ANTIGRAVITY + CODEX；下：DEEPSEEK + KIRO）。"""
     pad = 8
     f_sec = _get_font(14)
-    f_lbl = _get_font(14)
+    f_lbl = _get_font(13)
     f_small = _get_font(12)
 
     ag = snap.get("antigravity", {})
@@ -622,103 +891,75 @@ def _draw_ring_template(draw: ImageDraw.ImageDraw, width: int, height: int, snap
     ds = snap.get("deepseek", {})
     kr = snap.get("kiro")
 
-    # ── 上半区：ANTIGRAVITY 4 加粗圆环（64px 直径，8px 环宽）────────────────
-    draw.text((pad, 32), "ANTIGRAVITY", font=f_sec, fill=BLACK)
+    # ── 上半区左右并排：ANTIGRAVITY 2 环（左） | CODEX 2 环 + 重置卡（右）──
+    top_split_x = 200
+    draw.line((top_split_x, 34, top_split_x, 179), fill=BLACK, width=2)
+
+    # 左上：ANTIGRAVITY（x = 8..194）
+    ag_right = top_split_x - 6
+    draw.text((pad, 33), "ANTIGRAVITY", font=f_sec, fill=BLACK)
     ag_tag = _status_tag(ag.get("status", "unknown"), bool(ag.get("ok")))
     if ag_tag != "OK":
-        _draw_status_pill(draw, width - pad, 31, ag_tag, f_small, invert_pill=True)
+        _draw_status_pill(draw, ag_right, 32, ag_tag, f_small, invert_pill=True)
 
     if ag.get("ok"):
         rows = ag.get("rows") or []
-        centers_x = (52, 151, 249, 348)
-        for idx, ring_cx in enumerate(centers_x):
+        for idx, ring_cx in enumerate((54, 148)):
             row = rows[idx] if idx < len(rows) else {}
-            lbl = _truncate_text(draw, str(row.get("label") or "--"), f_lbl, 94)
+            lbl = _truncate_text(draw, str(row.get("label") or "--"), f_lbl, 90)
             rem = row.get("remaining_percent")
             reset_raw = str(row.get("reset") or "--")
-            f_rst = _fit_font(draw, reset_raw, (13, 12, 11), 94)
-            reset = _truncate_text(draw, reset_raw, f_rst, 94)
-            _draw_ring(draw, ring_cx, 84, 64, rem if _is_num(rem) else None, stroke_width=8)
+            f_rst = _fit_font(draw, reset_raw, (12, 11), 90)
+            reset = _truncate_text(draw, reset_raw, f_rst, 90)
+            _draw_ring(draw, ring_cx, 83, 60, rem if _is_num(rem) else None, stroke_width=8)
             lw, _ = _tsize(draw, lbl, f_lbl)
-            draw.text((ring_cx - lw // 2, 118), lbl, font=f_lbl, fill=BLACK)
+            draw.text((ring_cx - lw // 2, 117), lbl, font=f_lbl, fill=BLACK)
             rw, _ = _tsize(draw, reset, f_rst)
-            draw.text((ring_cx - rw // 2, 136), reset, font=f_rst, fill=BLACK)
+            draw.text((ring_cx - rw // 2, 134), reset, font=f_rst, fill=BLACK)
     else:
-        err_msg = _truncate_text(draw, f"ERROR: {ag.get('raw_status', 'unavailable')}", f_lbl, width - pad * 2)
+        err_msg = _truncate_text(draw, f"ERR: {ag.get('raw_status', 'unavailable')}", f_lbl, ag_right - pad)
         draw.text((pad, 80), err_msg, font=f_lbl, fill=BLACK)
 
-    _draw_dashed_line(draw, pad, width - pad, 155)
-
-    # ── 下半区左栏：CODEX 2 加粗圆环（62px 直径，8px 环宽）+ 重置卡 ───────────
-    split_x = 250
-    draw.line((split_x, 160, split_x, height - 6), fill=BLACK, width=2)
-
-    draw.text((pad, 159), "CODEX", font=f_sec, fill=BLACK)
+    # 右上：CODEX（x = 208..392）
+    cx_x = top_split_x + 8
+    cx_right = width - pad
+    cx_w = cx_right - cx_x
+    draw.text((cx_x, 33), "CODEX", font=f_sec, fill=BLACK)
     cx_tag = _status_tag(cx_data.get("status", "unknown"), bool(cx_data.get("ok")))
     if cx_tag != "OK":
-        _draw_status_pill(draw, split_x - 8, 158, cx_tag, f_small, invert_pill=True)
+        _draw_status_pill(draw, cx_right, 32, cx_tag, f_small, invert_pill=True)
 
     credits_info = cx_data.get("reset_credits") or {}
     reset_line1, reset_line2 = _format_reset_lines(credits_info, first_line_cards=1)
 
     if cx_data.get("ok"):
-        specs = (("short", "5h", 68), ("long", "Wk", 184))
-        for prefix, default_lbl, ring_cx in specs:
+        for prefix, default_lbl, ring_cx in (("short", "5h", 254), ("long", "Wk", 348)):
             used = cx_data.get(f"{prefix}_used_percent")
             rem = (100.0 - float(used)) if _is_num(used) else None
-            lbl = str(cx_data.get(f"{prefix}_label") or default_lbl)
-            reset = str(cx_data.get(f"{prefix}_reset") or "?")
-            _draw_ring(draw, ring_cx, 209, 62, rem, stroke_width=8)
-            cap_raw = f"{lbl} {reset}"
-            f_cap = _fit_font(draw, cap_raw, (13, 12, 11), 116)
-            cap = _truncate_text(draw, cap_raw, f_cap, 116)
-            cw, _ = _tsize(draw, cap, f_cap)
-            draw.text((ring_cx - cw // 2, 243), cap, font=f_cap, fill=BLACK)
+            lbl = _truncate_text(draw, str(cx_data.get(f"{prefix}_label") or default_lbl), f_lbl, 88)
+            reset_raw = str(cx_data.get(f"{prefix}_reset") or "?")
+            f_rst = _fit_font(draw, reset_raw, (12, 11), 90)
+            reset = _truncate_text(draw, reset_raw, f_rst, 90)
+            _draw_ring(draw, ring_cx, 83, 60, rem, stroke_width=8)
+            lw, _ = _tsize(draw, lbl, f_lbl)
+            draw.text((ring_cx - lw // 2, 117), lbl, font=f_lbl, fill=BLACK)
+            rw, _ = _tsize(draw, reset, f_rst)
+            draw.text((ring_cx - rw // 2, 134), reset, font=f_rst, fill=BLACK)
 
-        max_reset_w = split_x - pad - 8
         if reset_line1:
-            f_r1 = _fit_font(draw, reset_line1, (13, 12, 11), max_reset_w)
-            draw.text((pad, 262), _truncate_text(draw, reset_line1, f_r1, max_reset_w), font=f_r1, fill=BLACK)
+            f_r1 = _fit_font(draw, reset_line1, (12, 11, 10), cx_w)
+            draw.text((cx_x, 151), _truncate_text(draw, reset_line1, f_r1, cx_w), font=f_r1, fill=BLACK)
         if reset_line2:
-            f_r2 = _fit_font(draw, reset_line2, (13, 12, 11), max_reset_w)
-            draw.text((pad, 280), _truncate_text(draw, reset_line2, f_r2, max_reset_w), font=f_r2, fill=BLACK)
+            f_r2 = _fit_font(draw, reset_line2, (12, 11, 10), cx_w)
+            draw.text((cx_x, 166), _truncate_text(draw, reset_line2, f_r2, cx_w), font=f_r2, fill=BLACK)
     else:
-        err_msg = _truncate_text(draw, f"ERR: {cx_data.get('raw_status', 'unavailable')}", f_lbl, split_x - pad - 8)
-        draw.text((pad, 212), err_msg, font=f_lbl, fill=BLACK)
+        err_msg = _truncate_text(draw, f"ERR: {cx_data.get('raw_status', 'unavailable')}", f_lbl, cx_w)
+        draw.text((cx_x, 80), err_msg, font=f_lbl, fill=BLACK)
 
-    # ── 下半区右栏：上下双卡片（DEEPSEEK + KIRO）────────────────────────────
-    right_x = split_x + 10
-    right_end = width - pad
-    right_max_w = max(64, right_end - right_x)
+    _draw_dashed_line(draw, pad, width - pad, 183)
 
-    # 上卡：DEEPSEEK
-    bal_text, ds_tag = _format_deepseek_display(ds)
-    draw.text((right_x, 159), "DEEPSEEK", font=f_sec, fill=BLACK)
-    if ds_tag != "OK":
-        _draw_status_pill(draw, right_end, 158, ds_tag, f_small, invert_pill=True)
-    _draw_right_aligned_value(draw, right_end, 199, bal_text, (26, 24, 21, 18, 15, 13), right_max_w)
-
-    _draw_dashed_line(draw, right_x, right_end, 224)
-
-    # 下卡：KIRO
-    kiro_val, reset_full, reset_short, kiro_tag = _format_kiro_display(kr)
-    draw.text((right_x, 229), "KIRO", font=f_sec, fill=BLACK)
-    if kiro_tag not in ("OK", "--"):
-        _draw_status_pill(draw, right_end, 228, kiro_tag, f_small, invert_pill=True)
-    _draw_right_aligned_value(
-        draw, right_end, 262 if reset_full else 268, kiro_val, (24, 21, 19, 17, 15, 13), right_max_w
-    )
-    if reset_full:
-        f_11 = _get_font(11)
-        if _tsize(draw, reset_full, f_11)[0] <= right_max_w:
-            f_kr_rst = _fit_font(draw, reset_full, (12, 11), right_max_w)
-            rst_str = reset_full
-        else:
-            f_kr_rst = _fit_font(draw, reset_short, (12, 11), right_max_w)
-            rst_str = _truncate_text(draw, reset_short, f_kr_rst, right_max_w)
-        rst_bbox = draw.textbbox((0, 0), rst_str, font=f_kr_rst)
-        rw = rst_bbox[2] - rst_bbox[0]
-        draw.text((right_end - rw - rst_bbox[0], 280), rst_str, font=f_kr_rst, fill=BLACK)
+    # ── 下半区：左 DEEPSEEK (96px) | 右 KIRO 圆环 (272px) ──────────────────
+    _draw_bottom_ds_kiro(draw, width, height, top_y=187, ds=ds, kr=kr, mode="ring")
 
 
 def render_rlcd_image(

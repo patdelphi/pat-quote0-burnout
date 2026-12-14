@@ -22,7 +22,7 @@ import shutil
 import subprocess
 import threading
 import time
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 import requests
@@ -226,8 +226,15 @@ def _find_kiro_command():
     return None
 
 
-def parse_kiro_usage(text: str) -> dict:
-    """解析 CLI 的套餐已消耗额度与总额度；附加 credits 不属于套餐统计。"""
+def _shorten_kiro_bonus_name(name: str) -> str:
+    """精简 Bonus 积分名称（去掉常见前缀与后缀），保留可辨识主体。"""
+    short = re.sub(r"^\s*Kiro\s+", "", name.strip(), flags=re.IGNORECASE)
+    short = re.sub(r"\s+(?:bonus\s+)?credits?\s*$", "", short, flags=re.IGNORECASE).strip()
+    return short or name.strip()
+
+
+def parse_kiro_usage(text: str, today: date | None = None) -> dict:
+    """解析 CLI 的套餐及 Bonus 积分（已用/总额与到期日期）；附加 credits 不属于统计。"""
     number = r"[0-9][0-9,]*(?:\.[0-9]+)?"
     match = re.search(
         rf"Credits\s*\(\s*({number})\s+of\s+({number})\s+covered\s+in\s+plan\s*\)",
@@ -242,14 +249,54 @@ def parse_kiro_usage(text: str) -> dict:
     except (ValueError, OverflowError):
         return {"ok": False, "raw_status": "额度格式不可识别"}
     reset = re.search(r"resets\s+on\s+(\d{4}-\d{2}-\d{2})", text, re.IGNORECASE)
-    used_pct = round(min(1.0, used / total) * 100)
+
+    base_date = today or date.today()
+    bonuses = []
+    for b_match in re.finditer(
+        rf"^[ \t]*([^\r\n]+?)\s*:\s*({number})\s*/\s*({number})\s+credits\s+used"
+        rf"(?:,\s*expires\s+in\s+(\d+)\s+days?)?",
+        text,
+        re.IGNORECASE | re.MULTILINE,
+    ):
+        raw_name = b_match.group(1).strip()
+        try:
+            b_used = float(b_match.group(2).replace(",", ""))
+            b_total = float(b_match.group(3).replace(",", ""))
+            if not math.isfinite(b_used) or not math.isfinite(b_total) or b_total <= 0:
+                continue
+        except (ValueError, OverflowError):
+            continue
+        days = int(b_match.group(4)) if b_match.group(4) is not None else None
+        expires_on = (base_date + timedelta(days=days)).isoformat() if days is not None else "--"
+        bonuses.append({
+            "name": raw_name,
+            "short_name": _shorten_kiro_bonus_name(raw_name),
+            "used": max(0, round(b_used, 2)),
+            "remaining": max(0, round(b_total - b_used, 2)),
+            "total": b_total,
+            "expires_in_days": days,
+            "expires_on": expires_on,
+        })
+    # 按先到期优先排序（无过期天数的排最后）
+    bonuses.sort(key=lambda b: (b["expires_in_days"] is None, b["expires_in_days"] if b["expires_in_days"] is not None else 10**9))
+
+    bonus_remaining = sum(b["remaining"] for b in bonuses)
+    bonus_total = sum(b["total"] for b in bonuses)
+    bonus_used = sum(b["used"] for b in bonuses)
+    if used >= total and bonus_remaining > 0 and (total + bonus_total) > 0:
+        eff_pct = round(min(1.0, (used + bonus_used) / (total + bonus_total)) * 100)
+        status = _pct_status(eff_pct)
+    else:
+        status = _pct_status(round(min(1.0, used / total) * 100))
+
     return {
         "ok": True,
         "used": max(0, round(used, 2)),
         "remaining": max(0, round(total - used, 2)),
         "total": total,
         "reset": reset.group(1) if reset else "--",
-        "status": _pct_status(used_pct),
+        "bonuses": bonuses,
+        "status": status,
         "raw_status": "",
     }
 
@@ -964,12 +1011,10 @@ def build_antigravity_snapshot(agy: dict) -> dict:
             "raw_status": "invalid response",
         }
 
-    # 按固定顺序提取 Gemini 与 Claude/GPT 两组各自的 5h 与 weekly 窗口
+    # 仅提取 Gemini 的 5h 与 weekly 窗口（移除 Claude 行以释放版面空间）
     specs = (
         ("gemini", "gemini_5h", "Gem 5h", "5h"),
         ("gemini", "gemini_wk", "Gem Wk", "weekly"),
-        ("claude", "claude_5h", "Cld 5h", "5h"),
-        ("claude", "claude_wk", "Cld Wk", "weekly"),
     )
     rows = []
     for group_key, row_key, label, window_name in specs:

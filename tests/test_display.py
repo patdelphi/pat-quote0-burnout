@@ -182,16 +182,13 @@ class AntigravitySnapshotTests(unittest.TestCase):
         result = display.build_antigravity_snapshot({"ok": True, "raw": self.SAMPLE_RAW})
 
         self.assertTrue(result["ok"])
-        self.assertEqual(len(result["rows"]), 4)
+        self.assertEqual(len(result["rows"]), 2)
         self.assertEqual(
             [row["label"] for row in result["rows"]],
-            ["Gem 5h", "Gem Wk", "Cld 5h", "Cld Wk"],
+            ["Gem 5h", "Gem Wk"],
         )
         self.assertEqual(result["rows"][0]["remaining_percent"], 98)
         self.assertEqual(result["rows"][1]["remaining_percent"], 99)
-        self.assertEqual(result["rows"][2]["remaining_percent"], 65)
-        self.assertEqual(result["rows"][2]["used_percent"], 35)
-        self.assertEqual(result["rows"][3]["remaining_percent"], 95)
         self.assertEqual(result["status"], "ok")
         self.assertNotEqual(result["rows"][0]["reset"], "?")
 
@@ -220,9 +217,10 @@ class AntigravitySnapshotTests(unittest.TestCase):
             },
         }
         result = display.build_antigravity_snapshot({"ok": True, "raw": raw})
+        self.assertEqual(len(result["rows"]), 2)
         self.assertEqual(result["rows"][0]["status"], "warn")
-        self.assertEqual(result["rows"][2]["status"], "hot")
-        self.assertEqual(result["status"], "hot")
+        # 已移除 Claude 两行，仅 Gemini 决定整体状态
+        self.assertEqual(result["status"], "warn")
 
     def test_handles_antigravity_error_snapshot(self):
         result = display.build_antigravity_snapshot({"ok": False, "status": "no cli"})
@@ -296,7 +294,7 @@ class AntigravitySnapshotTests(unittest.TestCase):
         }
         result = display.build_antigravity_snapshot({"ok": True, "raw": http_raw})
         self.assertTrue(result["ok"])
-        self.assertEqual([r["remaining_percent"] for r in result["rows"]], [99, 99, 75, 95])
+        self.assertEqual([r["remaining_percent"] for r in result["rows"]], [99, 99])
         self.assertEqual(result["status"], "ok")
 
     @patch("display._get_antigravity_usage_cli")
@@ -324,7 +322,7 @@ class AntigravitySnapshotTests(unittest.TestCase):
         snap = display.build_snapshot()
         self.assertIn("antigravity", snap)
         self.assertTrue(snap["antigravity"]["ok"])
-        self.assertEqual(len(snap["antigravity"]["rows"]), 4)
+        self.assertEqual(len(snap["antigravity"]["rows"]), 2)
 
 
 if __name__ == "__main__":
