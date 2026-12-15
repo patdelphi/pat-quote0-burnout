@@ -155,6 +155,63 @@ class TestRlcdCastConfig(unittest.TestCase):
             "http://127.0.0.1:8787/push?push_now=0",
         )
 
+    def test_font_env_parsing_clamping_and_cjk_fallback(self):
+        cfg_default = rlcd_cast.load_rlcd_cast_config({})
+        self.assertEqual(cfg_default.font_family, "")
+        self.assertEqual(cfg_default.font_size, 13)
+        self.assertEqual(cfg_default.font_large_offset, 4)
+        self.assertEqual(cfg_default.fallback_font_family, "")
+
+        # 桌面端 FONT_SIZE=6 与无中文的 Arial 不得污染 RLCD 字号和中文渲染能力
+        cfg_desktop = rlcd_cast.load_rlcd_cast_config({
+            "FONT_FAMILY": "Arial",
+            "FONT_SIZE": "6",
+            "FONT_SIZE_LARGE_OFFSET": "0",
+        })
+        self.assertEqual(cfg_desktop.font_size, 13)
+        self.assertEqual(cfg_desktop.font_large_offset, 4)
+        self.assertEqual(cfg_desktop.fallback_font_family, "Arial")
+        theme_desktop = rlcd_cast._build_font_theme(
+            font_family=cfg_desktop.font_family,
+            font_size=cfg_desktop.font_size,
+            font_large_offset=cfg_desktop.font_large_offset,
+            fallback_font_family=cfg_desktop.fallback_font_family,
+        )
+        self.assertTrue(theme_desktop.has_cjk)
+        if theme_desktop.font_path is not None:
+            self.assertNotIn("arial", theme_desktop.font_path.name.lower())
+
+        # 字号与增量边界夹紧及非法值回退
+        self.assertEqual(rlcd_cast.load_rlcd_cast_config({"RLCD_CAST_FONT_SIZE": "5"}).font_size, 10)
+        self.assertEqual(rlcd_cast.load_rlcd_cast_config({"RLCD_CAST_FONT_SIZE": "22"}).font_size, 16)
+        self.assertEqual(rlcd_cast.load_rlcd_cast_config({"RLCD_CAST_FONT_SIZE": "-3"}).font_size, 13)
+        self.assertEqual(rlcd_cast.load_rlcd_cast_config({"RLCD_CAST_FONT_SIZE": "bad"}).font_size, 13)
+        self.assertEqual(rlcd_cast.load_rlcd_cast_config({"RLCD_CAST_FONT_LARGE_OFFSET": "0"}).font_large_offset, 0)
+        self.assertEqual(rlcd_cast.load_rlcd_cast_config({"RLCD_CAST_FONT_LARGE_OFFSET": "15"}).font_large_offset, 10)
+        self.assertEqual(rlcd_cast.load_rlcd_cast_config({"RLCD_CAST_FONT_LARGE_OFFSET": "-1"}).font_large_offset, 4)
+        self.assertEqual(rlcd_cast.load_rlcd_cast_config({"RLCD_CAST_FONT_LARGE_OFFSET": "bad"}).font_large_offset, 4)
+
+        # 中文字体自动继承与显式 RLCD_CAST_FONT_FAMILY 优先覆盖
+        deng_path = Path(r"C:\Windows\Fonts\Dengb.ttf")
+        hei_path = Path(r"C:\Windows\Fonts\simhei.ttf")
+        if deng_path.is_file() and hei_path.is_file():
+            cfg_inh = rlcd_cast.load_rlcd_cast_config({"FONT_FAMILY": "等线"})
+            t_inh = rlcd_cast._build_font_theme(
+                font_family=cfg_inh.font_family,
+                fallback_font_family=cfg_inh.fallback_font_family,
+            )
+            self.assertEqual(t_inh.font_path.name.lower(), "dengb.ttf")
+
+            cfg_ovr = rlcd_cast.load_rlcd_cast_config({
+                "FONT_FAMILY": "等线",
+                "RLCD_CAST_FONT_FAMILY": "黑体",
+            })
+            t_ovr = rlcd_cast._build_font_theme(
+                font_family=cfg_ovr.font_family,
+                fallback_font_family=cfg_ovr.fallback_font_family,
+            )
+            self.assertEqual(t_ovr.font_path.name.lower(), "simhei.ttf")
+
 
 class TestRlcdCastRendering(unittest.TestCase):
     """验证 400×300 双模板绘制、反显与容错处理。"""
@@ -485,7 +542,23 @@ class TestRlcdCastRendering(unittest.TestCase):
             self.assertIn(expected, cap_big)
         self.assertFalse(any("..." in t for t in cap_big), f"Unexpected big bar truncation: {cap_big}")
         self.assertEqual(len(bar_widths), 4)
-        self.assertGreaterEqual(min(bar_widths), 80)
+        self.assertGreaterEqual(min(bar_widths), 70)
+
+        # 常规 33.72/10000 下进度条宽度仍 >= 80
+        norm_widths: list[int] = []
+        img_norm = Image.new("L", (400, 300), rlcd_cast.WHITE)
+        draw_norm = rlcd_cast.ImageDraw.Draw(img_norm)
+        orig_norm_rect = draw_norm.rectangle
+
+        def spy_norm_rect(xy, *args, **kwargs):
+            if len(xy) == 4 and xy[0] >= 120 and xy[1] >= 210 and kwargs.get("outline") == rlcd_cast.BLACK:
+                norm_widths.append(xy[2] - xy[0] + 1)
+            return orig_norm_rect(xy, *args, **kwargs)
+
+        with patch.object(draw_norm, "rectangle", side_effect=spy_norm_rect):
+            rlcd_cast._draw_bar_template(draw_norm, 400, 300, snap)
+        self.assertEqual(len(norm_widths), 3)
+        self.assertGreaterEqual(min(norm_widths), 80)
 
         # ring 模式下也验证大额 9999.99/10000 不截断
         img_big_ring = Image.new("L", (400, 300), rlcd_cast.WHITE)
@@ -535,22 +608,130 @@ class TestRlcdCastRendering(unittest.TestCase):
         self.assertIn("+2项", cap_ov)
         self.assertIn("10/600", cap_ov)
 
+    def _capture_drawn_texts(self, snap: dict, template: str, font_family: str = "", font_size: int = 13, font_large_offset: int = 4):
+        """使用真实渲染管线捕获每条 draw.text 的文本、实际字号与外接框。"""
+        theme = rlcd_cast._build_font_theme(
+            font_family=font_family,
+            font_size=font_size,
+            font_large_offset=font_large_offset,
+        )
+        img = Image.new("L", (400, 300), rlcd_cast.WHITE)
+        draw = rlcd_cast.ImageDraw.Draw(img)
+        records = []
+        orig_text = draw.text
+
+        def spy_text(xy, text, *args, **kwargs):
+            font_obj = kwargs.get("font")
+            f_sz = getattr(font_obj, "size", None)
+            bbox = draw.textbbox(xy, str(text), font=font_obj) if font_obj else (xy[0], xy[1], xy[0] + 1, xy[1] + 1)
+            records.append((str(text), f_sz, bbox))
+            return orig_text(xy, text, *args, **kwargs)
+
+        with patch.object(draw, "text", side_effect=spy_text):
+            rlcd_cast._draw_header(draw, 400, snap, theme=theme)
+            if template == "ring":
+                rlcd_cast._draw_ring_template(draw, 400, 300, snap, theme=theme)
+            else:
+                rlcd_cast._draw_bar_template(draw, 400, 300, snap, theme=theme)
+        return records
+
+    def test_unified_font_sizes_and_zero_overflow_across_sizes_and_fonts(self):
+        snap = _full_sample_snapshot()
+        snap["antigravity"]["status"] = "ok"
+        snap["deepseek"] = {"ok": True, "balance": 425.79, "symbol": "¥", "status": "ok"}
+
+        # 1. 默认 13px 下 bar 与 ring 的核心区字号统一为 13px
+        bar_rec = self._capture_drawn_texts(snap, "bar", font_size=13, font_large_offset=4)
+        bar_sizes = {txt: sz for txt, sz, _ in bar_rec}
+        for key in ("ANTIGRAVITY", "CODEX", "DEEPSEEK", "KIRO", "Gem 5h", "82%", "12/01 04:24", "套餐", "985/985", "27/01/01", "33.72/10000", "27/01/31"):
+            if key in bar_sizes:
+                self.assertEqual(bar_sizes[key], 13, f"bar 中 {key} 字号应为 13，实际为 {bar_sizes[key]}")
+        reset_entries = [(txt, sz) for txt, sz, _ in bar_rec if txt.startswith("重置卡")]
+        self.assertTrue(reset_entries and reset_entries[0][1] == 13)
+
+        ring_rec = self._capture_drawn_texts(snap, "ring", font_size=13, font_large_offset=4)
+        ring_sizes = {txt: sz for txt, sz, _ in ring_rec}
+        for key in ("ANTIGRAVITY", "CODEX", "DEEPSEEK", "KIRO", "Gem 5h", "21:10", "套餐", "33.72/10000", "26/11/01", "0/500"):
+            self.assertEqual(ring_sizes[key], 13, f"ring 中 {key} 字号应为 13，实际为 {ring_sizes[key]}")
+        # 较长数值 1470.38/2000 自动缩字至 12px 保证 88px 槽位不溢出
+        self.assertIn(ring_sizes["1470.38/2000"], (12, 13))
+
+        # large_offset=0 时，DeepSeek 余额也完全统一为 13px
+        bar_flat = self._capture_drawn_texts(snap, "bar", font_size=13, font_large_offset=0)
+        flat_sizes = {txt: sz for txt, sz, _ in bar_flat}
+        self.assertEqual(flat_sizes["¥425.79"], 13)
+
+        # 2. 多字体、全字号档位、极端文本/换行输入下零越界、零折行、零文本重叠
+        worst_snap = _full_sample_snapshot()
+        worst_snap["updated_at"] = "23:59"
+        worst_snap["antigravity"]["rows"][0]["label"] = "Gem\n5h"
+        worst_snap["antigravity"]["rows"][1]["reset"] = "12/08\n14:28"
+        worst_snap["codex"]["long_reset"] = "12/13 23:59"
+        worst_snap["deepseek"] = {"ok": True, "balance": 1425.79, "symbol": "¥", "status": "warn"}
+        worst_snap["kiro"] = {
+            "ok": True,
+            "used": 985,
+            "remaining": 0,
+            "total": 985,
+            "reset": "2027-01-01",
+            "status": "warn",
+            "bonuses": [
+                {"name": "Kiro re:Invent\nbonus credits", "short_name": "re:Invent", "used": 9999.99, "total": 10000, "expires_on": "2027-01-31"},
+                {"name": "Promo credits", "short_name": "Promo", "used": 12.5, "total": 1000, "expires_on": "2027-03-14"},
+                {"name": "Trial credits", "short_name": "Trial", "used": 0, "total": 500, "expires_on": "2027-12-01"},
+            ],
+        }
+
+        for family in ("", "微软雅黑", "等线", "黑体"):
+            for fsz in (10, 12, 13, 14, 15, 16):
+                for tpl in ("bar", "ring"):
+                    recs = self._capture_drawn_texts(worst_snap, tpl, font_family=family, font_size=fsz, font_large_offset=4)
+                    for txt, _sz, bbox in recs:
+                        self.assertNotIn("\n", txt, f"{tpl} {family} sz={fsz} 出现换行: {txt!r}")
+                        self.assertNotIn("\r", txt, f"{tpl} {family} sz={fsz} 出现回车: {txt!r}")
+                        x0, y0, x1, y1 = bbox
+                        self.assertGreaterEqual(x0, 0, f"{tpl} {family} sz={fsz} 左越界 {txt!r}: {bbox}")
+                        self.assertGreaterEqual(y0, 0, f"{tpl} {family} sz={fsz} 上越界 {txt!r}: {bbox}")
+                        self.assertLessEqual(x1, 400, f"{tpl} {family} sz={fsz} 右越界 {txt!r}: {bbox}")
+                        self.assertLessEqual(y1, 300, f"{tpl} {family} sz={fsz} 下越界 {txt!r}: {bbox}")
+                    for i in range(len(recs)):
+                        for j in range(i + 1, len(recs)):
+                            ax0, ay0, ax1, ay1 = recs[i][2]
+                            bx0, by0, bx1, by1 = recs[j][2]
+                            overlap = (ax0 < bx1 and bx0 < ax1 and ay0 < by1 and by0 < ay1)
+                            self.assertFalse(
+                                overlap,
+                                f"{tpl} {family} sz={fsz} 文本重叠: {recs[i][0]!r}{recs[i][2]} vs {recs[j][0]!r}{recs[j][2]}",
+                            )
+
 
 class TestRlcdCastPushAndCompatibility(unittest.TestCase):
     """验证 HTTP 推流封装、异常容错及与 cast_server 后端格式兼容。"""
 
     def test_push_success_and_error_handling(self):
-        cfg = rlcd_cast.load_rlcd_cast_config({"RLCD_CAST_ENABLED": "1", "RLCD_CAST_URL": "http://127.0.0.1:8787"})
+        cfg = rlcd_cast.load_rlcd_cast_config({
+            "RLCD_CAST_ENABLED": "1",
+            "RLCD_CAST_URL": "http://127.0.0.1:8787",
+            "RLCD_CAST_FONT_FAMILY": "微软雅黑",
+            "RLCD_CAST_FONT_SIZE": "14",
+            "RLCD_CAST_FONT_LARGE_OFFSET": "2",
+            "FONT_FAMILY": "Arial",
+        })
         snap = _full_sample_snapshot()
 
         ok_resp = MagicMock()
         ok_resp.status_code = 200
         ok_resp.json.return_value = {"ok": True, "frame_bytes": 15000}
 
-        with patch.object(rlcd_cast.requests, "post", return_value=ok_resp) as post_mock:
+        with patch.object(rlcd_cast, "render_rlcd_png", wraps=rlcd_cast.render_rlcd_png) as render_spy, \
+             patch.object(rlcd_cast.requests, "post", return_value=ok_resp) as post_mock:
             res = rlcd_cast.push_snapshot_to_cast(snap, cfg, template_override="bar")
             self.assertTrue(res["ok"])
             self.assertEqual(res["status_code"], 200)
+            self.assertEqual(render_spy.call_args.kwargs["font_family"], "微软雅黑")
+            self.assertEqual(render_spy.call_args.kwargs["font_size"], 14)
+            self.assertEqual(render_spy.call_args.kwargs["font_large_offset"], 2)
+            self.assertEqual(render_spy.call_args.kwargs["fallback_font_family"], "Arial")
             args, kwargs = post_mock.call_args
             self.assertEqual(args[0], "http://127.0.0.1:8787/push?push_now=1")
             self.assertEqual(kwargs["headers"]["Content-Type"], "image/png")

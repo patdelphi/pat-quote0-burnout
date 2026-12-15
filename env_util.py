@@ -47,6 +47,9 @@ export RLCD_CAST_INVERT=0                          # 是否反显：0 白底黑�
 export RLCD_CAST_PUSH_NOW=1                        # 推送时附带 push_now=1 立即刷屏
 export RLCD_CAST_TIMEOUT=5                         # HTTP 推送超时（秒）
 export RLCD_CAST_INTERVAL=1                        # 定时推送间隔（秒），默认 1 秒，0=关闭定时重推
+export RLCD_CAST_FONT_FAMILY=""                    # RLCD 字体名称或文件路径（留空自动复用支持中文的 FONT_FAMILY，默认微软雅黑粗体）
+export RLCD_CAST_FONT_SIZE=13                      # RLCD 统一基础字号（px，范围 10-16，默认 13；超宽自动缩字防溢出）
+export RLCD_CAST_FONT_LARGE_OFFSET=4               # RLCD 余额等重点数值字号增量（0-10，默认 4；设为 0 则全部统一大小）
 """
 
 
